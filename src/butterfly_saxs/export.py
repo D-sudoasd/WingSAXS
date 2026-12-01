@@ -13,6 +13,7 @@ import hashlib
 import importlib.metadata as importlib_metadata
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -61,6 +62,7 @@ from .figure_support import save_agg_figure
 from .file_identity import file_version, sha256_file
 from .output_lock import output_lock
 from .producer import exporter_identity
+from .settings import canonical_q_unit
 
 
 _NPZ_CHUNK_BYTES = 1_048_576
@@ -797,6 +799,7 @@ class StreamingBatchExporter:
                     self._old_details_handle = self._targets["frame_details"].open(encoding="utf-8")
                 self._old_npz_metadata = dict(parsed)
             except BaseException:
+                self._close_original_details()
                 if self._old_npz is not None:
                     self._old_npz.close()
                     self._old_npz = None
@@ -1514,6 +1517,384 @@ def _export_batch_locked(
     )
 
 
+_RADIAL_1D_SCHEMA = "wingsaxs.radial_1d.v1"
+
+_Q_UNIT_ASCII_AND_COLUMN: dict[str, tuple[str, str]] = {
+    "nm⁻¹": ("nm^-1", "q_nm_inv"),
+    "Å⁻¹": ("A^-1", "q_A_inv"),
+    "pixel-q": ("pixel-q", "q_pixel"),
+}
+
+
+def _radial_q_unit_token_and_column(q_unit: Any) -> tuple[str, str, str]:
+    """Return ``(canonical_unit, ascii_unit_label, csv_column_name)``."""
+    canonical = canonical_q_unit(q_unit)
+    if canonical in _Q_UNIT_ASCII_AND_COLUMN:
+        ascii_label, col_name = _Q_UNIT_ASCII_AND_COLUMN[canonical]
+        return canonical, ascii_label, col_name
+    label = str(q_unit or "unknown").strip() or "unknown"
+    return "unknown", label, "q"
+
+
+def _radial_q_conversion_scale(source_canonical: str, target_canonical: str) -> float:
+    if source_canonical == target_canonical:
+        return 1.0
+    if source_canonical == "nm⁻¹" and target_canonical == "Å⁻¹":
+        return 0.1
+    if source_canonical == "Å⁻¹" and target_canonical == "nm⁻¹":
+        return 10.0
+    raise ValueError(
+        f"Cannot convert radial q_unit from {source_canonical!r} to {target_canonical!r}; "
+        "uncalibrated pixel-q/unknown coordinates cannot be converted to physical reciprocal units"
+    )
+
+
+def _clean_comment_value(value: Any) -> str:
+    return str(value).replace("\r", " ").replace("\n", " ").strip()
+
+
+def _as_float_1d(values: Any, name: str) -> np.ndarray:
+    if isinstance(values, (str, bytes)):
+        raise ValueError(f"{name} must be a 1-D numeric sequence")
+    if isinstance(values, np.ndarray):
+        if values.ndim != 1:
+            raise ValueError(f"{name} must be a 1-D sequence, got shape {values.shape!r}")
+        if values.dtype.kind in {"f", "i", "u"}:
+            return values.astype(float, copy=False)
+    try:
+        parsed = [
+            np.nan if v is None or (isinstance(v, str) and not v.strip()) else float(v)
+            for v in values
+        ]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a 1-D numeric sequence") from exc
+    arr = np.asarray(parsed, dtype=float)
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be a 1-D sequence")
+    return arr
+
+
+def export_radial_1d_csv(
+    path: str | os.PathLike[str],
+    q: Sequence[float | None] | np.ndarray,
+    intensity: Sequence[float | None] | np.ndarray,
+    *,
+    sigma: Sequence[float | None] | np.ndarray | None = None,
+    q_unit: str = "nm^-1",
+    output_q_unit: str | None = None,
+    intensity_mode: str = "calibrated",
+    intensity_unit: str | None = None,
+    uncertainty_kind: str | None = None,
+    count: Sequence[int | None] | np.ndarray | None = None,
+    coverage: Sequence[float | None] | np.ndarray | None = None,
+    frame_id: str | None = None,
+    source: str | None = "WingSAXS",
+    metadata: Mapping[str, Any] | None = None,
+    include_diagnostics: bool = False,
+    drop_empty: bool = True,
+    force: bool = False,
+) -> Path:
+    """Export one 1D radial ``I(q)`` curve as an unambiguous CSV with ``#`` provenance headers.
+
+    The format is directly consumable by downstream 1D SAS tools
+    (``SasCurve_Analyzer``, ``AI-sasview``, ``AI-SASfit``, ``pandas.read_csv(comment="#")``):
+
+    * ``#`` comment lines record ``q_unit``, ``intensity_mode``, ``intensity_unit``,
+      ``uncertainty_kind``, and provenance metadata without inventing absent scales.
+    * The wavevector column name encodes its physical unit explicitly
+      (``q_A_inv``, ``q_nm_inv``, ``q_pixel``, or ``q``).
+    * Physical unit conversion via ``output_q_unit`` is permitted only between
+      calibrated ``nm^-1`` and ``A^-1``; ``pixel-q`` / ``unknown`` fail closed.
+    * Absent ``sigma`` is never fabricated; when no finite uncertainties exist,
+      the ``sigma`` column is omitted and ``# uncertainty_kind: none`` is written.
+    """
+
+    target = Path(path).expanduser()
+    if target.exists() and not force:
+        raise FileExistsError(f"1D radial CSV already exists: {target} (pass force=True to overwrite)")
+
+    q_arr = _as_float_1d(q, "q")
+    I_arr = _as_float_1d(intensity, "intensity")
+    if q_arr.shape != I_arr.shape:
+        raise ValueError(f"q shape {q_arr.shape!r} does not match intensity shape {I_arr.shape!r}")
+
+    sig_arr: np.ndarray | None = None
+    if sigma is not None:
+        sig_arr = _as_float_1d(sigma, "sigma")
+        if sig_arr.shape != q_arr.shape:
+            raise ValueError(f"sigma shape {sig_arr.shape!r} does not match q shape {q_arr.shape!r}")
+
+    cnt_arr: np.ndarray | None = None
+    if count is not None:
+        cnt_arr = _as_float_1d(count, "count")
+        if cnt_arr.shape != q_arr.shape:
+            raise ValueError(f"count shape {cnt_arr.shape!r} does not match q shape {q_arr.shape!r}")
+
+    cov_arr: np.ndarray | None = None
+    if coverage is not None:
+        cov_arr = _as_float_1d(coverage, "coverage")
+        if cov_arr.shape != q_arr.shape:
+            raise ValueError(f"coverage shape {cov_arr.shape!r} does not match q shape {q_arr.shape!r}")
+
+    mode = str(intensity_mode or "calibrated").strip().lower()
+    if mode not in {"calibrated", "raw"}:
+        raise ValueError(f"intensity_mode must be 'calibrated' or 'raw', got {intensity_mode!r}")
+
+    src_canon, src_ascii, src_col = _radial_q_unit_token_and_column(q_unit)
+    if output_q_unit is not None:
+        out_canon, out_ascii, q_col = _radial_q_unit_token_and_column(output_q_unit)
+        if out_canon == "unknown":
+            raise ValueError(f"Unsupported output_q_unit={output_q_unit!r}; use 'A^-1', 'nm^-1', or 'pixel-q'")
+        scale = _radial_q_conversion_scale(src_canon, out_canon)
+    else:
+        out_canon, out_ascii, q_col = src_canon, src_ascii, src_col
+        scale = 1.0
+
+    q_out = q_arr * scale
+
+    emitted_indices: list[int] = []
+    omitted_empty = 0
+    for idx in range(q_out.size):
+        q_ok = math.isfinite(float(q_out[idx]))
+        I_ok = math.isfinite(float(I_arr[idx]))
+        cnt_ok = True if cnt_arr is None else (math.isfinite(float(cnt_arr[idx])) and float(cnt_arr[idx]) > 0.0)
+        if drop_empty and not (q_ok and I_ok and cnt_ok):
+            omitted_empty += 1
+            continue
+        emitted_indices.append(idx)
+
+    if sig_arr is not None and emitted_indices:
+        sel_sig = sig_arr[emitted_indices]
+        finite_sig = sel_sig[np.isfinite(sel_sig)]
+        if finite_sig.size and np.any(finite_sig < 0.0):
+            raise ValueError("sigma must be non-negative on emitted bins")
+        has_sigma = bool(finite_sig.size > 0)
+    else:
+        has_sigma = False
+
+    if has_sigma:
+        eff_unc_kind = _clean_comment_value(uncertainty_kind or "statistical_sigma")
+    else:
+        eff_unc_kind = "none"
+
+    if intensity_unit is not None and str(intensity_unit).strip():
+        eff_intensity_unit = _clean_comment_value(intensity_unit)
+    elif mode == "raw":
+        eff_intensity_unit = "raw_counts"
+    else:
+        eff_intensity_unit = "unknown"
+
+    columns = [q_col, "I"]
+    if has_sigma:
+        columns.append("sigma")
+    if include_diagnostics:
+        if cnt_arr is not None:
+            columns.append("count")
+        if cov_arr is not None:
+            columns.append("coverage")
+
+    header_lines = [
+        f"# source: {_clean_comment_value(source or 'WingSAXS')}",
+        f"# schema: {_RADIAL_1D_SCHEMA}",
+        f"# q_column: {q_col}",
+        f"# q_unit: {out_ascii}",
+    ]
+    if src_canon != out_canon:
+        header_lines.append(f"# source_q_unit: {src_ascii}")
+    header_lines.extend(
+        [
+            f"# intensity_mode: {mode}",
+            f"# intensity_unit: {eff_intensity_unit}",
+            f"# uncertainty_kind: {eff_unc_kind}",
+        ]
+    )
+    if frame_id is not None and str(frame_id).strip():
+        header_lines.append(f"# frame_id: {_clean_comment_value(frame_id)}")
+    if drop_empty:
+        header_lines.append(f"# empty_bins_omitted: {omitted_empty}")
+    if metadata:
+        for key, value in metadata.items():
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                rendered = ", ".join(_clean_comment_value(v) for v in value if v is not None)
+                if not rendered:
+                    continue
+            else:
+                rendered = _clean_comment_value(value)
+                if not rendered:
+                    continue
+            header_lines.append(f"# {_clean_comment_value(key)}: {rendered}")
+
+    buf = io.StringIO()
+    for line in header_lines:
+        buf.write(line + "\n")
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(columns)
+    for idx in emitted_indices:
+        row: list[Any] = [
+            f"{float(q_out[idx]):.12g}" if math.isfinite(float(q_out[idx])) else "",
+            f"{float(I_arr[idx]):.12g}" if math.isfinite(float(I_arr[idx])) else "",
+        ]
+        if has_sigma:
+            assert sig_arr is not None
+            sv = float(sig_arr[idx])
+            row.append(f"{sv:.12g}" if math.isfinite(sv) else "")
+        if include_diagnostics:
+            if cnt_arr is not None:
+                cv = float(cnt_arr[idx])
+                row.append(str(int(round(cv))) if math.isfinite(cv) else "")
+            if cov_arr is not None:
+                cov = float(cov_arr[idx])
+                row.append(f"{cov:.8g}" if math.isfinite(cov) else "")
+        writer.writerow(row)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".radial1d-", suffix=".csv", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(buf.getvalue())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def export_frame_radial_1d_csv(
+    source_obj: Any,
+    path: str | os.PathLike[str],
+    *,
+    channel: str = "full_azimuth",
+    output_q_unit: str | None = None,
+    include_diagnostics: bool = False,
+    drop_empty: bool = True,
+    force: bool = False,
+) -> Path:
+    """Export a 1D radial CSV directly from a ``PipelineResult``, ``saxs_physics`` radial block, or ``measure_frame`` dict."""
+
+    mapping: Mapping[str, Any]
+    if isinstance(source_obj, Mapping):
+        mapping = source_obj
+    else:
+        mapping = {
+            "metadata": getattr(source_obj, "metadata", None),
+            "analysis": getattr(source_obj, "analysis", None),
+            "saxs_physics": getattr(source_obj, "saxs_physics", None),
+            "qmap": getattr(source_obj, "qmap", None),
+        }
+
+    meta = mapping.get("metadata") if isinstance(mapping.get("metadata"), Mapping) else {}
+    saxs_phys = mapping.get("saxs_physics") if isinstance(mapping.get("saxs_physics"), Mapping) else None
+
+    # Case 1: PipelineResult / result mapping with saxs_physics.radial OR direct radial result dict
+    radial_block: Mapping[str, Any] | None = None
+    if saxs_phys is not None and isinstance(saxs_phys.get("radial"), Mapping):
+        radial_block = saxs_phys["radial"]
+    elif isinstance(mapping.get("full_azimuth"), Mapping) or isinstance(mapping.get("lobe_sectored"), Mapping):
+        radial_block = mapping
+
+    if radial_block is not None:
+        chan_obj = radial_block.get(channel)
+        if not isinstance(chan_obj, Mapping):
+            raise ValueError(
+                f"Radial channel {channel!r} is unavailable; available keys: {sorted(radial_block.keys())}"
+            )
+        q_vals = chan_obj.get("q_centers")
+        I_vals = chan_obj.get("I_q")
+        if q_vals is None or I_vals is None:
+            raise ValueError(f"Radial channel {channel!r} does not contain q_centers and I_q arrays")
+        sigma_vals = chan_obj.get("sigma_radial")
+        q_unit = (
+            radial_block.get("q_unit")
+            or (saxs_phys.get("q_unit") if saxs_phys else None)
+            or (mapping.get("qmap", {}).get("q_unit") if isinstance(mapping.get("qmap"), Mapping) else None)
+            or "unknown"
+        )
+        intensity_mode = (
+            radial_block.get("intensity_mode")
+            or (saxs_phys.get("intensity_mode") if saxs_phys else None)
+            or (mapping.get("analysis", {}).get("intensity_mode") if isinstance(mapping.get("analysis"), Mapping) else None)
+            or "calibrated"
+        )
+        intensity_unit = (
+            (saxs_phys.get("source_intensity_unit") if saxs_phys else None)
+            or meta.get("source_intensity_unit")
+        )
+        deferred = (
+            (saxs_phys.get("deferred_2d_corrections") if saxs_phys else None)
+            or meta.get("deferred_2d_corrections")
+        )
+        extra_meta: dict[str, Any] = {"channel": channel}
+        if deferred:
+            extra_meta["deferred_2d_corrections"] = list(deferred)
+        unc_src = (
+            (saxs_phys.get("uncertainty", {}).get("source") if isinstance(saxs_phys and saxs_phys.get("uncertainty"), Mapping) else None)
+            or meta.get("uncertainty_source")
+        )
+        if unc_src:
+            extra_meta["uncertainty_source"] = unc_src
+        frame_id = meta.get("frame_id") or meta.get("path")
+        return export_radial_1d_csv(
+            path,
+            q_vals,
+            I_vals,
+            sigma=sigma_vals,
+            q_unit=str(q_unit),
+            output_q_unit=output_q_unit,
+            intensity_mode=str(intensity_mode),
+            intensity_unit=str(intensity_unit) if intensity_unit else None,
+            uncertainty_kind="statistical_sigma" if sigma_vals is not None else "none",
+            count=chan_obj.get("counts"),
+            coverage=chan_obj.get("coverage"),
+            frame_id=str(frame_id) if frame_id is not None else None,
+            metadata=extra_meta,
+            include_diagnostics=include_diagnostics,
+            drop_empty=drop_empty,
+            force=force,
+        )
+
+    # Case 2: report_measurements.measure_frame dict (radial_rows + summary)
+    radial_rows = mapping.get("radial_rows")
+    if isinstance(radial_rows, Sequence) and not isinstance(radial_rows, (str, bytes)):
+        summary = mapping.get("summary") if isinstance(mapping.get("summary"), Mapping) else {}
+        q_vals = [row.get("q_center") for row in radial_rows if isinstance(row, Mapping)]
+        I_vals = [row.get("mean") for row in radial_rows if isinstance(row, Mapping)]
+        sem_vals = [row.get("sem") for row in radial_rows if isinstance(row, Mapping)]
+        cnt_vals = [row.get("count") for row in radial_rows if isinstance(row, Mapping)]
+        cov_vals = [row.get("coverage") for row in radial_rows if isinstance(row, Mapping)]
+        q_unit = summary.get("q_unit", "unknown")
+        intensity_mode = summary.get("intensity_mode", "calibrated")
+        intensity_unit = meta.get("source_intensity_unit")
+        return export_radial_1d_csv(
+            path,
+            q_vals,
+            I_vals,
+            sigma=sem_vals,
+            q_unit=str(q_unit),
+            output_q_unit=output_q_unit,
+            intensity_mode=str(intensity_mode),
+            intensity_unit=str(intensity_unit) if intensity_unit else None,
+            uncertainty_kind="pixel_sampling_sem",
+            count=cnt_vals,
+            coverage=cov_vals,
+            frame_id=str(meta.get("frame_id")) if meta.get("frame_id") is not None else None,
+            metadata={"channel": "full_azimuth_binned"},
+            include_diagnostics=include_diagnostics,
+            drop_empty=drop_empty,
+            force=force,
+        )
+
+    raise ValueError(
+        "Could not locate a 1D radial profile on source_obj; run analyze_frame(..., include_physics=True), "
+        "measure_radial_coarsening_observables(...), or measure_frame(...)"
+    )
+
+
 export_results = export_batch
 write_exports = export_batch
 export_batch_results = export_batch
@@ -1524,6 +1905,8 @@ __all__ = [
     "StreamingBatchExporter",
     "export_batch",
     "export_batch_results",
+    "export_frame_radial_1d_csv",
+    "export_radial_1d_csv",
     "export_results",
     "write_exports",
 ]

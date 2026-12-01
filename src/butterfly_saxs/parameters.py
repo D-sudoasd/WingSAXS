@@ -173,48 +173,6 @@ def _compiled_evaluator(expr: str):
     return _compile(tree)
 
 
-def _evaluate_tree(node: ast.AST, values: Mapping[str, float]) -> float:
-    """Evaluate an already validated expression AST.
-
-    Keeping this interpreter explicit makes the accepted syntax auditable and
-    prevents accidental expansion of the expression language when Python
-    changes its AST implementation.
-    """
-
-    if isinstance(node, ast.Expression):
-        return _evaluate_tree(node.body, values)
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, (bool, np.bool_)) or not isinstance(node.value, Real):
-            raise ValueError("parameter expressions only support numeric constants")
-        return _as_finite_float(node.value, "expression constant")
-    if isinstance(node, ast.Name):
-        if node.id in values:
-            return float(values[node.id])
-        if node.id in _CONSTANTS:
-            return _CONSTANTS[node.id]
-        raise ValueError(f"unknown variable in parameter expression: {node.id}")
-    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARYOPS:
-        return float(_UNARYOPS[type(node.op)](_evaluate_tree(node.operand, values)))
-    if isinstance(node, ast.BinOp) and type(node.op) in _BINOPS:
-        left = _evaluate_tree(node.left, values)
-        right = _evaluate_tree(node.right, values)
-        try:
-            result = _BINOPS[type(node.op)](left, right)
-        except (ArithmeticError, ValueError, OverflowError) as exc:
-            raise ValueError(f"could not evaluate parameter expression: {exc}") from exc
-        return _as_finite_float(result, "expression result")
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUNCTIONS:
-        if node.keywords:
-            raise ValueError("keyword arguments are not allowed in parameter expressions")
-        args = [_evaluate_tree(arg, values) for arg in node.args]
-        try:
-            result = _FUNCTIONS[node.func.id](*args)
-        except (ArithmeticError, ValueError, OverflowError) as exc:
-            raise ValueError(f"could not evaluate parameter expression: {exc}") from exc
-        return _as_finite_float(result, "expression result")
-    raise ValueError(f"unsupported syntax in parameter expression: {ast.dump(node, include_attributes=False)}")
-
-
 @dataclass
 class ParameterSpec:
     """Description of one fit parameter.

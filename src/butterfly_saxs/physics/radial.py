@@ -395,7 +395,8 @@ def _summarize_radial_channel(
     kratky_peak["kratky_background_subtracted"] = True
     kratky_peak["I_bg_estimate"] = _finite(I_bg)
 
-    if intensity_mode == "raw":
+    mode = _normalise_intensity_mode(intensity_mode)
+    if mode == "raw":
         q_win = None
         q_win_bg_sub = None
         q_win_stat_stderr = None
@@ -682,6 +683,8 @@ def measure_radial_coarsening_observables(
             obs_q = q_mag[usable_full]
             if obs_q.size == 0:
                 obs_q = q_mag[geom_mask]
+            if obs_q.size == 0:
+                raise ValueError("qx and qy contain no finite reciprocal-space coordinates")
             q_min = float(np.min(obs_q))
             q_max = float(np.max(obs_q))
             if q_min == q_max:

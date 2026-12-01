@@ -246,6 +246,7 @@ def read_preflight_inputs(
         mask_dataset,
         hash_groups["mask"],
         external_roots,
+        mask_convention=context.selected_convention,
     )
     external_mask: np.ndarray | None = None
     valid_mask: np.ndarray | None = None

@@ -15,9 +15,11 @@ and records the convention in its metadata.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -281,7 +283,7 @@ def load_image(
     )
     if uncertainty_dataset is not None and not uncertainty_dataset.strip():
         raise DatasetSelectionError("uncertainty_dataset path/key cannot be empty")
-    if uncertainty_dataset is not None and not is_auto_uncertainty and kind not in {"hdf5", "npz"}:
+    if uncertainty_dataset is not None and not is_auto_uncertainty and kind not in {"hdf5", "npz", "fabio"}:
         raise DatasetSelectionError(
             f"explicit uncertainty_dataset {uncertainty_dataset!r} is only supported for HDF5/NPZ sources"
         )
@@ -289,6 +291,42 @@ def load_image(
     if kind == "fabio":
         array, metadata, selected_frame = _read_fabio(source, frame=frame)
         selected_dataset = None
+        if uncertainty_dataset is not None:
+            h5_companion, declared_h5 = _resolve_fabio_uncertainty_h5(
+                source, metadata.get("header", {})
+            )
+            if h5_companion is not None:
+                expected_2d = (
+                    (int(array.shape[0]), int(array.shape[1]))
+                    if getattr(array, "ndim", 0) == 2
+                    else None
+                )
+                if is_auto_uncertainty:
+                    try:
+                        uncertainty, unc_ds = load_h5_uncertainty(
+                            h5_companion,
+                            uncertainty_dataset="auto",
+                            frame=selected_frame,
+                            expected_shape=expected_2d,
+                        )
+                        if uncertainty is not None and unc_ds is not None:
+                            uncertainty_source = f"{declared_h5 or h5_companion.name}::{unc_ds}"
+                    except (DataIOError, OSError) as exc:
+                        metadata["uncertainty_probe_warning"] = str(exc)
+                else:
+                    uncertainty, unc_ds = load_h5_uncertainty(
+                        h5_companion,
+                        uncertainty_dataset=uncertainty_dataset,
+                        frame=selected_frame,
+                        expected_shape=expected_2d,
+                    )
+                    if uncertainty is not None and unc_ds is not None:
+                        uncertainty_source = f"{declared_h5 or h5_companion.name}::{unc_ds}"
+            elif not is_auto_uncertainty:
+                raise DatasetSelectionError(
+                    f"explicit uncertainty_dataset {uncertainty_dataset!r} is only supported for "
+                    "HDF5/NPZ sources (or FabIO EDF files declaring an existing UncertaintyHDF5 companion)"
+                )
     elif kind == "tiff":
         array, metadata, selected_frame, selected_dataset = _read_tiff(
             source, frame=frame, dataset=dataset
@@ -527,6 +565,14 @@ def _is_singleton_channel_4d_shape(shape: Sequence[int]) -> bool:
         and int(shape[2]) >= 4
         and int(shape[3]) >= 4
     )
+
+
+def _is_supported_h5_dataset_shape(shape: Sequence[int]) -> bool:
+    """Return True for 2D, 3D stack, or singleton-channel 4D ``(N, 1, H, W)`` datasets."""
+
+    if len(shape) in {2, 3}:
+        return True
+    return _is_singleton_channel_4d_shape(shape)
 
 
 def _select_frame(
@@ -874,12 +920,13 @@ def _read_fabio(
             selected_frame = int(frame)
         data = np.array(image.data, copy=True)
         header = dict(getattr(image, "header", {}) or {})
-        metadata = {
+        metadata: dict[str, Any] = {
             "format": source.suffix.lower().lstrip("."),
             "fabio_class": type(image).__name__,
             "frame_count": nframes,
             "header": header,
         }
+        metadata.update(_extract_fabio_source_provenance(header))
         return data, metadata, selected_frame
     except FrameSelectionError:
         raise
@@ -1113,6 +1160,326 @@ def load_h5_uncertainty(
         raise DataIOError(f"could not read HDF5 uncertainty from {source}: {exc}") from exc
 
 
+def _parse_bool_flag(value: Any) -> bool | None:
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if value is None:
+        return None
+    text = str(value).strip().casefold()
+    if text in {"true", "1", "yes", "on"}:
+        return True
+    if text in {"false", "0", "no", "off"}:
+        return False
+    return None
+
+
+def _decode_h5_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, np.ndarray):
+        if value.size != 1:
+            return None
+        value = value.item()
+    if isinstance(value, (bytes, np.bytes_)):
+        try:
+            text = bytes(value).decode("utf-8", errors="replace").strip()
+        except Exception:
+            return None
+        return text or None
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    if isinstance(value, np.generic):
+        return _decode_h5_text(value.item())
+    return None
+
+
+def _is_abs_calibrated_unit(unit_text: str | None) -> bool | None:
+    if not unit_text:
+        return None
+    low = unit_text.strip().lower().replace(" ", "")
+    if low in {"cm^-1", "cm-1", "1/cm", "cm⁻¹", "absolute_cm^-1", "absolute_cm-1"}:
+        return True
+    if low in {"counts", "raw", "raw_counts", "adu", "arb", "a.u."}:
+        return False
+    return None
+
+
+def _extract_fabio_source_provenance(header: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract non-mutating intensity & deferred-correction provenance from EDF/CBF headers."""
+
+    if not header:
+        return {}
+    normalized = {str(key).casefold(): value for key, value in header.items()}
+    schema = _decode_h5_text(normalized.get("saxsabsschema"))
+    intensity_unit = _decode_h5_text(
+        normalized.get("intensityunit", normalized.get("units"))
+    )
+    image_type = _decode_h5_text(normalized.get("imagetype"))
+    mask_path = _decode_h5_text(normalized.get("maskpath"))
+    mask_convention = _decode_h5_text(normalized.get("maskconvention"))
+    uncertainty_h5 = _decode_h5_text(normalized.get("uncertaintyhdf5"))
+    uncertainty_status = _decode_h5_text(normalized.get("uncertaintystatus"))
+    expanded_u_status = _decode_h5_text(normalized.get("expandedustatus"))
+
+    deferred: list[str] = []
+    if _parse_bool_flag(normalized.get("solidangleappliedinimage")) is False:
+        deferred.append("solid_angle")
+    if _parse_bool_flag(normalized.get("polarizationappliedinimage")) is False:
+        deferred.append("polarization")
+
+    provenance: dict[str, Any] = {}
+    if schema is not None:
+        provenance["schema"] = schema
+    if image_type is not None:
+        provenance["image_type"] = image_type
+    if intensity_unit is not None:
+        provenance["intensity_unit"] = intensity_unit
+        abs_flag = _is_abs_calibrated_unit(intensity_unit)
+        if abs_flag is not None:
+            provenance["abs_calibrated"] = abs_flag
+    if mask_path is not None:
+        provenance["mask_path"] = mask_path
+    if mask_convention is not None:
+        provenance["mask_convention"] = mask_convention
+    if uncertainty_h5 is not None:
+        provenance["uncertainty_hdf5"] = uncertainty_h5
+    if uncertainty_status is not None:
+        provenance["uncertainty_status"] = uncertainty_status
+    if expanded_u_status is not None:
+        provenance["expanded_u_status"] = expanded_u_status
+    if deferred:
+        provenance["deferred_2d_corrections"] = list(deferred)
+
+    out: dict[str, Any] = {}
+    if intensity_unit is not None:
+        out["source_intensity_unit"] = intensity_unit
+    if deferred:
+        out["deferred_2d_corrections"] = list(deferred)
+    if provenance:
+        out["source_provenance"] = provenance
+    return out
+
+
+def _resolve_fabio_uncertainty_h5(
+    source: Path, header: Mapping[str, Any]
+) -> tuple[Path | None, str | None]:
+    """Safely resolve an EDF header's ``UncertaintyHDF5`` path relative to the package."""
+
+    if not header:
+        return None, None
+    normalized = {str(key).casefold(): value for key, value in header.items()}
+    declared = _decode_h5_text(normalized.get("uncertaintyhdf5"))
+    if not declared:
+        return None, None
+    rel_text = declared.replace("\\", "/")
+    candidate_rel = Path(rel_text)
+    if candidate_rel.suffix.lower() not in {".h5", ".hdf5", ".nxs"}:
+        return None, declared
+
+    if candidate_rel.is_absolute():
+        resolved = candidate_rel.expanduser().resolve(strict=False)
+        return (resolved if resolved.is_file() else None), declared
+
+    # Reject parent-traversal segments so a crafted header cannot escape the package tree.
+    if ".." in candidate_rel.parts:
+        return None, declared
+
+    source_resolved = source.expanduser().resolve(strict=False)
+    for base in (source_resolved.parent, source_resolved.parent.parent):
+        base_resolved = base.resolve(strict=False)
+        cand = (base_resolved / candidate_rel).resolve(strict=False)
+        try:
+            cand.relative_to(base_resolved)
+        except ValueError:
+            continue
+        if cand.is_file():
+            return cand, declared
+    return None, declared
+
+
+def _is_nexus_signal_dataset(node: Any, h5py_module: Any) -> bool:
+    if node is None or not isinstance(node, h5py_module.Dataset):
+        return False
+    if getattr(node.dtype, "kind", "O") not in {"f", "i", "u"}:
+        return False
+    shape = tuple(int(dim) for dim in getattr(node, "shape", ()))
+    return _is_supported_h5_dataset_shape(shape)
+
+
+def _nexus_group_signal_path(group: Any, h5py_module: Any) -> str | None:
+    nx_class = _decode_h5_text(group.attrs.get("NX_class"))
+    if nx_class is None or nx_class.casefold() != "nxdata":
+        return None
+    signal_name = _decode_h5_text(group.attrs.get("signal"))
+    if not signal_name:
+        return None
+    target = group.get(signal_name)
+    if not _is_nexus_signal_dataset(target, h5py_module):
+        return None
+    return str(target.name).lstrip("/")
+
+
+def _resolve_nexus_default_signal(handle: Any, h5py_module: Any) -> str | None:
+    """Resolve the NeXus ``@default`` -> ``NXdata/@signal`` chain in O(1) without tree scan."""
+
+    current: Any = handle
+    visited: set[str] = set()
+    for _ in range(8):
+        name = str(getattr(current, "name", "/"))
+        if name in visited:
+            return None
+        visited.add(name)
+        direct_sig = _nexus_group_signal_path(current, h5py_module)
+        if direct_sig is not None:
+            return direct_sig
+        nxt_name = _decode_h5_text(current.attrs.get("default"))
+        if not nxt_name:
+            return None
+        nxt = current.get(nxt_name)
+        if nxt is None or not isinstance(nxt, h5py_module.Group):
+            return None
+        current = nxt
+    return None
+
+
+def _resolve_nexus_signal_dataset(
+    handle: Any,
+    h5py_module: Any,
+) -> tuple[str | None, str | None]:
+    """Return ``(dataset_path, discovery_mode)`` when an HDF5 file uniquely declares a NeXus signal."""
+
+    default_sig = _resolve_nexus_default_signal(handle, h5py_module)
+    if default_sig is not None:
+        return default_sig, "nexus_default"
+
+    signals: list[str] = []
+    root_sig = _nexus_group_signal_path(handle, h5py_module)
+    if root_sig is not None:
+        signals.append(root_sig)
+
+    def _visit_groups(_name: str, obj: Any) -> None:
+        if isinstance(obj, h5py_module.Group):
+            sig = _nexus_group_signal_path(obj, h5py_module)
+            if sig is not None and sig not in signals:
+                signals.append(sig)
+
+    handle.visititems(_visit_groups)
+    if len(signals) == 1:
+        return signals[0], "nexus_signal"
+    return None, None
+
+
+def _extract_hdf5_source_provenance(
+    handle: Any,
+    h5py_module: Any,
+    dataset_attrs: Mapping[str, Any],
+    file_attrs: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Extract intensity-unit & deferred-correction provenance from HDF5 attrs and ``/entry/metadata_json``."""
+
+    intensity_unit = _decode_h5_text(
+        dataset_attrs.get("units", dataset_attrs.get("unit"))
+    )
+    meta_json: dict[str, Any] = {}
+    meta_node = handle.get("entry/metadata_json")
+    if meta_node is not None and isinstance(meta_node, h5py_module.Dataset):
+        try:
+            raw_json = _decode_h5_text(meta_node[()])
+            if raw_json:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, Mapping):
+                    meta_json = dict(parsed)
+        except Exception:
+            meta_json = {}
+
+    if intensity_unit is None:
+        intensity_unit = _decode_h5_text(
+            meta_json.get("intensity_unit", meta_json.get("units"))
+        )
+    schema = _decode_h5_text(
+        meta_json.get(
+            "schema",
+            meta_json.get(
+                "schema_version",
+                file_attrs.get("SAXSAbsSchema", file_attrs.get("schema")),
+            ),
+        )
+    )
+    if schema is None:
+        entry_node = handle.get("entry")
+        if entry_node is not None and hasattr(entry_node, "attrs"):
+            schema = _decode_h5_text(entry_node.attrs.get("schema"))
+    deferred: list[str] = []
+
+    def _check_deferred_mapping(mapping: Mapping[str, Any]) -> None:
+        for key, label in (
+            ("solid_angle_applied_in_image", "solid_angle"),
+            ("solid_angle_applied", "solid_angle"),
+            ("solid_angle", "solid_angle"),
+            ("polarization_applied_in_image", "polarization"),
+            ("polarization_applied", "polarization"),
+            ("polarization", "polarization"),
+        ):
+            if key in mapping and _parse_bool_flag(mapping.get(key)) is False and label not in deferred:
+                deferred.append(label)
+        raw_not_burned = mapping.get(
+            "not_burned_into_2d_values",
+            mapping.get("not_applied_corrections"),
+        )
+        if isinstance(raw_not_burned, Sequence) and not isinstance(raw_not_burned, (str, bytes)):
+            for item in raw_not_burned:
+                tok = str(item).strip().casefold().replace("-", "_").replace(" ", "_")
+                if "solid_angle" in tok and "solid_angle" not in deferred:
+                    deferred.append("solid_angle")
+                elif ("polarization" in tok or "polarisation" in tok) and "polarization" not in deferred:
+                    deferred.append("polarization")
+
+    if meta_json:
+        _check_deferred_mapping(meta_json)
+        for sub_key in (
+            "corrections_applied_in_image",
+            "corrections",
+            "source_intensity",
+            "calibration",
+        ):
+            sub = meta_json.get(sub_key)
+            if isinstance(sub, Mapping):
+                _check_deferred_mapping(sub)
+
+    provenance: dict[str, Any] = {}
+    if schema is not None:
+        provenance["schema"] = schema
+    if intensity_unit is not None:
+        provenance["intensity_unit"] = intensity_unit
+        abs_flag = _is_abs_calibrated_unit(intensity_unit)
+        if abs_flag is not None:
+            provenance["abs_calibrated"] = abs_flag
+    unc_sub = meta_json.get("uncertainty")
+    unc_map = unc_sub if isinstance(unc_sub, Mapping) else {}
+    for key, nested_key in (
+        ("uncertainty_status", "status"),
+        ("expanded_u_status", "expanded_status"),
+        ("image_type", None),
+    ):
+        val = _decode_h5_text(meta_json.get(key))
+        if val is None and nested_key is not None:
+            val = _decode_h5_text(unc_map.get(nested_key))
+        if val is not None:
+            provenance[key] = val
+    if deferred:
+        provenance["deferred_2d_corrections"] = list(deferred)
+
+    out: dict[str, Any] = {}
+    if intensity_unit is not None:
+        out["source_intensity_unit"] = intensity_unit
+    if deferred:
+        out["deferred_2d_corrections"] = list(deferred)
+    if provenance:
+        out["source_provenance"] = provenance
+    return out
+
+
 def _read_hdf5(
     source: Path,
     *,
@@ -1154,21 +1521,41 @@ def _read_hdf5(
                         f"available: {datasets!r}"
                     )
             else:
-                datasets = []
+                default_sig = _resolve_nexus_default_signal(handle, h5py)
+                if default_sig is not None:
+                    selected_dataset = default_sig
+                    node = handle[selected_dataset]
+                    datasets = [selected_dataset]
+                    discovery_mode = "nexus_default"
+                else:
+                    datasets = []
+                    nexus_signals: list[str] = []
+                    root_sig = _nexus_group_signal_path(handle, h5py)
+                    if root_sig is not None:
+                        nexus_signals.append(root_sig)
 
-                def visit(name: str, obj: Any) -> None:
-                    if isinstance(obj, h5py.Dataset):
-                        datasets.append(name)
+                    def visit(name: str, obj: Any) -> None:
+                        if isinstance(obj, h5py.Dataset):
+                            datasets.append(name)
+                        elif isinstance(obj, h5py.Group):
+                            sig = _nexus_group_signal_path(obj, h5py)
+                            if sig is not None and sig not in nexus_signals:
+                                nexus_signals.append(sig)
 
-                handle.visititems(visit)
-                if len(datasets) != 1:
-                    raise DatasetSelectionError(
-                        f"HDF5 source {source} has datasets {datasets!r}; "
-                        "select dataset='...' explicitly"
-                    )
-                selected_dataset = datasets[0]
-                node = handle[selected_dataset]
-                discovery_mode = "tree_scan"
+                    handle.visititems(visit)
+                    if len(datasets) == 1:
+                        selected_dataset = datasets[0]
+                        node = handle[selected_dataset]
+                        discovery_mode = "tree_scan"
+                    elif len(nexus_signals) == 1:
+                        selected_dataset = nexus_signals[0]
+                        node = handle[selected_dataset]
+                        discovery_mode = "nexus_signal"
+                    else:
+                        raise DatasetSelectionError(
+                            f"HDF5 source {source} has datasets {datasets!r}; "
+                            "select dataset='...' explicitly"
+                        )
 
             array, selected_frame = _read_hdf5_node_frame(
                 node, frame=frame, source=source
@@ -1185,13 +1572,18 @@ def _read_hdf5(
                     image_dataset=selected_dataset,
                     expected_shape=(int(array.shape[0]), int(array.shape[1])),
                 )
+            file_attrs = _attribute_dict(handle.attrs)
+            dataset_attrs = _attribute_dict(node.attrs)
             metadata: dict[str, Any] = {
                 "format": "hdf5",
                 "datasets": datasets,
                 "dataset_discovery": discovery_mode,
-                "file_attrs": _attribute_dict(handle.attrs),
-                "dataset_attrs": _attribute_dict(node.attrs),
+                "file_attrs": file_attrs,
+                "dataset_attrs": dataset_attrs,
             }
+            metadata.update(
+                _extract_hdf5_source_provenance(handle, h5py, dataset_attrs, file_attrs)
+            )
             return array, metadata, selected_frame, selected_dataset, uncertainty, uncertainty_source
     except (DatasetSelectionError, FrameSelectionError, DataShapeError):
         raise

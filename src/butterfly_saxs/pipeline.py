@@ -38,6 +38,7 @@ from .cancellation import AnalysisCancelled, raise_if_cancelled
 from .path_utils import filter_supported_image_paths
 from .csv_utils import safe_csv_cell
 from .public_ellipse import canonical_ellipse_payload
+from .settings import canonical_q_unit
 from .errors import PipelineError
 
 
@@ -2238,6 +2239,7 @@ def _compute_saxs_physics_block(
     uncertainty: np.ndarray | None = None,
     uncertainty_source: str | None = None,
     geometry_cache: Any = None,
+    source_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute additive strict-JSON-safe saxs_physics block on observed valid pixels."""
 
@@ -2251,14 +2253,23 @@ def _compute_saxs_physics_block(
         valid_mask = np.asarray(domain.fit_valid_mask, dtype=bool)
     q_window = tuple(float(v) for v in domain.q_window)
 
-    # Optionally build/reuse Slice A SAXSGeometryCache when available.
+    # Optionally build/reuse Slice A SAXSGeometryCache only when its native unit
+    # matches the active q_unit (never mix nm^-1 geometry cache with A^-1 or pixel-q).
     saxs_geom_cache: Any = None
     try:
         from . import geometry as geometry_module
 
         build_cache_fn = getattr(geometry_module, "build_geometry_cache", None)
         raw_geom = qmap_obj.get("object") if isinstance(qmap_obj, Mapping) else None
-        if callable(build_cache_fn) and raw_geom is not None and hasattr(raw_geom, "q_nm_inv"):
+        raw_geom_unit = getattr(raw_geom, "q_unit", "nm^-1") if raw_geom is not None else None
+        if (
+            callable(build_cache_fn)
+            and raw_geom is not None
+            and hasattr(raw_geom, "q_nm_inv")
+            and canonical_q_unit(q_unit) == canonical_q_unit(raw_geom_unit)
+            and math.isfinite(q_window[1])
+            and q_window[1] > 0.0
+        ):
             saxs_geom_cache = build_cache_fn(
                 raw_geom,
                 valid_mask=valid_mask,
@@ -2419,6 +2430,22 @@ def _compute_saxs_physics_block(
             None if intensity_mode == "raw" else q_win_stat_stderr
         )
 
+    src_meta = source_metadata if isinstance(source_metadata, Mapping) else {}
+    src_intensity_unit = src_meta.get("source_intensity_unit")
+    deferred_corrections = src_meta.get("deferred_2d_corrections")
+    if isinstance(deferred_corrections, (list, tuple)) and deferred_corrections:
+        deferred_list = [str(item) for item in deferred_corrections if item]
+        if deferred_list:
+            deferred_note = (
+                "Source 2D metadata declares deferred corrections not burned into image intensities ("
+                + ", ".join(deferred_list)
+                + "); intensities are preserved unchanged."
+            )
+            if deferred_note not in caveats:
+                caveats.append(deferred_note)
+    else:
+        deferred_list = []
+
     payload: dict[str, Any] = {
         "intensity_mode": intensity_mode,
         "bright_axis_convention": bright_axis_convention,
@@ -2434,6 +2461,10 @@ def _compute_saxs_physics_block(
         "uncertainty": uncertainty_summary,
         "caveats": caveats,
     }
+    if src_intensity_unit is not None:
+        payload["source_intensity_unit"] = str(src_intensity_unit)
+    if deferred_list:
+        payload["deferred_2d_corrections"] = deferred_list
     return _jsonable(payload, array_summary=False)
 
 
@@ -2705,21 +2736,21 @@ def analyze_frame(
     cancel_event: Any = None,
     beamstop_radius_px: float | str | None = None,
     uncertainty_dataset: str | None = None,
-    include_physics: bool = False,
-    intensity_mode: str = "calibrated",
-    bright_axis_convention: str = "draw",
+    include_physics: bool | None = None,
+    intensity_mode: str | None = None,
+    bright_axis_convention: str | None = None,
 ) -> PipelineResult:
     """Run read → qmap → observables → ridge → symmetric ellipse → full2d."""
 
     raise_if_cancelled(cancel_event, "frame-load")
     resolved_intensity_mode = _normalise_intensity_mode(
         intensity_mode
-        if intensity_mode != "calibrated"
+        if intensity_mode is not None
         else _config_value(config, "intensity_mode", "calibrated")
     )
     resolved_convention = _normalise_bright_axis_convention(
         bright_axis_convention
-        if bright_axis_convention != "draw"
+        if bright_axis_convention is not None
         else _config_value(config, "bright_axis_convention", "draw")
     )
     resolved_beamstop = (
@@ -2732,8 +2763,10 @@ def analyze_frame(
         if uncertainty_dataset is not None
         else _config_value(config, "uncertainty_dataset", None)
     )
-    resolved_include_physics = bool(
-        include_physics or _config_value(config, "include_physics", False)
+    resolved_include_physics = (
+        bool(_config_value(config, "include_physics", False))
+        if include_physics is None
+        else bool(include_physics)
     )
     bundle = _read_frame_bundle(
         source,
@@ -2921,6 +2954,7 @@ def analyze_frame(
             uncertainty=bundle.uncertainty,
             uncertainty_source=bundle.uncertainty_source,
             geometry_cache=geometry_cache,
+            source_metadata=metadata,
         )
     public_analysis = {
         key: value for key, value in options.items()

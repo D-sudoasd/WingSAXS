@@ -475,9 +475,11 @@ $projectRoot = (Get-Location).Path
   --include-physics --intensity-mode calibrated -o results\frame_0001
 ```
 
-- `--uncertainty-dataset <path|auto>`：读取 HDF5 伴随统计不确定度数组（`auto` 自动探测 `/entry/data/uncertainty/statistical` 等标准路径），用于传播逐箱径向统计标准误与 `q_win_stat_stderr`。
+- `--uncertainty-dataset <path|auto>`：读取 HDF5 伴随统计不确定度数组（`auto` 自动探测 `/entry/data/uncertainty/statistical` 等标准路径），并支持遵循 AbsSAXS 2D EDF 头部的 `UncertaintyHDF5` 相对伴随路径；用于传播逐箱径向统计标准误与 `q_win_stat_stderr`。对符合 NeXus `NXdata/@signal` 约定的标定 HDF5（如 AbsSAXS 输出的 `/entry/data/I_abs_2d`），省略 `--dataset` 时也会自动唯一解析信号数据集并记录强度单位及未烧录校正 provenance。
 - `--include-physics`：在结果中附加 `saxs_physics` 汇总块（方位角谐波 `A_2`/`A_4`/`P_2`、`C2-bridge + 4-lobe` 拟合、分列的直接 `I(q)` 峰与 Kratky `q^2 I(q)` 峰、窗口受限不变量 `Q_win` 及垂直条纹 Grubb/Williamson-Hall 表观横向宽度 `W`）。
 - `--intensity-mode {calibrated,raw}`：显式声明强度标定状态。仅在 `calibrated` 下报告 `Q_win`；选择 `raw` 时 `Q_win` 强制返回 `null`，避免原始计数被误当作绝对散射不变量。
+- `--bright-axis-convention {draw,reference}`：`analyze`、`batch` 与 `advise` 均支持该选项，用于指定主亮桥沿拉伸轴（`draw`）或参考轴（`reference`）。
+- 1D 径向互操作导出：`butterfly_saxs.export_radial_1d_csv` 与 `export_frame_radial_1d_csv` 可导出带 `#` 元数据头（`q_unit`、`intensity_mode`、`intensity_unit`、`uncertainty_kind`）与显式单位列名（`q_A_inv` / `q_nm_inv` / `q_pixel`、`I`、可选 `sigma`）的标准 1D CSV（支持已标定 `nm^-1` 与 `A^-1` 间显式转换，绝不捏造缺失 `sigma` 或把 `pixel-q` 转成物理单位），可直接供 `SasCurve_Analyzer`、`AI-sasview` 与 `AI-SASfit` 读取。
 
 ### 11.3 `bsaxs init-manifest`、精确像素去重、并行 worker 与序列诊断
 

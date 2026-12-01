@@ -14,6 +14,7 @@ from ._common import (
     _FWHM_PER_SIGMA,
     _finite,
     _normalise_intensity_mode,
+    _ols_line,
     _periodic_dist_deg,
     _q_unit_info,
     _resolve_2d_context,
@@ -155,34 +156,15 @@ def _fit_1d_transverse_gaussian(
 
 
 def _ols_line_with_stderr(x: np.ndarray, y: np.ndarray) -> dict[str, Any]:
-    """Exact ordinary least squares fit ``y = intercept + slope * x`` with stderr and R^2."""
-    n = int(x.size)
-    X = np.column_stack((np.ones(n, dtype=float), x))
-    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
-    intercept, slope = float(beta[0]), float(beta[1])
-    pred = X @ beta
-    resid = y - pred
-    sse = float(np.sum(resid ** 2))
-    sst = float(np.sum((y - float(np.mean(y))) ** 2))
-    r2 = float(1.0 - sse / sst) if sst > 1.0e-30 else (1.0 if sse <= 1.0e-30 else 0.0)
-    rmse = float(math.sqrt(sse / float(n)))
-
-    intercept_se = None
-    slope_se = None
-    if n > 2:
-        s2 = sse / float(n - 2)
-        cov = np.linalg.pinv(X.T @ X) * s2
-        if cov[0, 0] >= 0.0:
-            intercept_se = _finite(math.sqrt(float(cov[0, 0])))
-        if cov[1, 1] >= 0.0:
-            slope_se = _finite(math.sqrt(float(cov[1, 1])))
+    """Exact centered ordinary least squares fit ``y = intercept + slope * x`` with stderr and R^2."""
+    fit = _ols_line(x, y, confidence_level=None)
     return {
-        "intercept": intercept,
-        "slope": slope,
-        "intercept_stderr": intercept_se,
-        "slope_stderr": slope_se,
-        "r_squared": _finite(r2),
-        "rmse": _finite(rmse),
+        "intercept": fit["intercept"],
+        "slope": fit["slope"],
+        "intercept_stderr": fit["intercept_stderr"],
+        "slope_stderr": fit["slope_stderr"],
+        "r_squared": fit["r_squared"],
+        "rmse": fit["rmse"],
     }
 
 

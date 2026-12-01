@@ -252,9 +252,11 @@ def uncertainty_provenance(
         try:
 
             def read_reference_schema() -> tuple[str, list[dict[str, Any]]]:
+                from ..io import DataIOError, _import_h5py
+
                 try:
-                    import h5py
-                except ImportError:
+                    h5py = _import_h5py()
+                except (ImportError, DataIOError):
                     return "h5py_unavailable", []
                 rows: list[dict[str, Any]] = []
                 with h5py.File(resolved, "r") as handle:

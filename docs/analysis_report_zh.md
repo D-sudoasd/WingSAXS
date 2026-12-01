@@ -126,7 +126,7 @@ bsaxs package results/sample --resume
 
 片层几何长表另含 `lamellar_parameters.csv`（周期来源与几何参数及状态）、`lamellar_directions.csv`（观测方位和方向支持记录）、`lamellar_period_by_angle.csv`（按角度采样对应椭圆分支的条件周期 `2π/R(β)`，另标注实测方向支持；采样曲线属于拟合模型）和 `lamellar_changes.csv`（可比较的序列变化）。`Ln_from_minor_axis = 2π/b` 保留为独立短轴参考；分支匹配不明确时不填方向周期。这些表保留输入参数来源，不将厚度、宽度或深度假设标为拟合测量。
 
-逐帧目录还包含 `measurements.json`、`polar_measurements.npz` 和 `fit_details.json`。它们分别保存该帧统计摘要、二维 q-角度分箱数组和原有拟合详情。如果 `butterfly.profiles` 中保存了逐点法向剖面记录，会生成实测强度与已有局部拟合曲线图；有已保存 profile 残差时，另生成 residual 图。有 point/arc fit diagnostics 时，会生成 `frame####_fit_support` 图，显示脊点残差与距离、定位尺度、弧段残差、端点支持比例和支持计数。报告只绘制实际保存的数据，不为缺少 profile 或诊断的帧构造图。原生数组仍在批次的 `results.npz` 中；`array_catalog.csv` 和报告页面将帧与数组键对应起来。新增的原生 `frame_details.jsonl` 保留逐帧完整标量拟合、候选、观测支持、不确定度诊断及实际 profile 的数组引用。
+逐帧目录还包含 `measurements.json`、`polar_measurements.npz`、`radial_1d.csv` 和 `fit_details.json`。它们分别保存该帧统计摘要、二维 q-角度分箱数组、带 `#` provenance 头与显式单位列名（`q_nm_inv`/`q_A_inv`/`q_pixel`, `I`, 可选 `sigma`）的标准单帧 1D 径向 CSV，以及原有拟合详情。如果 `butterfly.profiles` 中保存了逐点法向剖面记录，会生成实测强度与已有局部拟合曲线图；有已保存 profile 残差时，另生成 residual 图。有 point/arc fit diagnostics 时，会生成 `frame####_fit_support` 图，显示脊点残差与距离、定位尺度、弧段残差、端点支持比例和支持计数。报告只绘制实际保存的数据，不为缺少 profile 或诊断的帧构造图。原生数组仍在批次的 `results.npz` 中；`array_catalog.csv` 和报告页面将帧与数组键对应起来。新增的原生 `frame_details.jsonl` 保留逐帧完整标量拟合、候选、观测支持、不确定度诊断及实际 profile 的数组引用。
 
 ## 读取统计量时的边界
 

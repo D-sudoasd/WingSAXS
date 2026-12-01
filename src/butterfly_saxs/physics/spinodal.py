@@ -7,63 +7,14 @@ import math
 from typing import Any
 
 import numpy as np
-from scipy.stats import t as student_t
 
 from ..serialization import json_safe
-from ._common import _finite, _finite_list, _validate_q_window
+from ._common import _finite, _finite_list, _ols_line, _validate_q_window
 
 
 def _ols_simple(x: np.ndarray, y: np.ndarray, *, confidence_level: float = 0.95) -> dict[str, Any]:
-    """Return OLS ``y = intercept + slope * x`` statistics with Student-t CIs."""
-    n = int(x.size)
-    if n < 2 or float(np.ptp(x)) <= 1.0e-15:
-        return {
-            "n_points": n,
-            "dof": 0,
-            "slope": None,
-            "intercept": None,
-            "slope_stderr": None,
-            "intercept_stderr": None,
-            "slope_ci": None,
-            "r_squared": None,
-            "rmse": None,
-        }
-    X = np.column_stack((np.ones(n, dtype=float), x))
-    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
-    intercept = float(beta[0])
-    slope = float(beta[1])
-    pred = X @ beta
-    resid = y - pred
-    sse = float(np.sum(resid ** 2))
-    sst = float(np.sum((y - float(np.mean(y))) ** 2))
-    r2 = float(1.0 - sse / sst) if sst > 1.0e-30 else (1.0 if sse <= 1.0e-30 else 0.0)
-    rmse = float(math.sqrt(sse / float(n)))
-
-    dof = n - 2
-    slope_se: float | None = None
-    intercept_se: float | None = None
-    slope_ci: list[float | None] | None = None
-    if dof > 0:
-        s2 = sse / float(dof)
-        cov = np.linalg.pinv(X.T @ X) * s2
-        t_crit = float(student_t.ppf(0.5 * (1.0 + float(confidence_level)), df=dof))
-        if cov[0, 0] >= 0.0:
-            intercept_se = _finite(math.sqrt(float(cov[0, 0])))
-        if cov[1, 1] >= 0.0:
-            slope_se = _finite(math.sqrt(float(cov[1, 1])))
-            if slope_se is not None:
-                slope_ci = [_finite(slope - t_crit * slope_se), _finite(slope + t_crit * slope_se)]
-    return {
-        "n_points": n,
-        "dof": dof,
-        "slope": _finite(slope),
-        "intercept": _finite(intercept),
-        "slope_stderr": slope_se,
-        "intercept_stderr": intercept_se,
-        "slope_ci": slope_ci,
-        "r_squared": _finite(r2),
-        "rmse": _finite(rmse),
-    }
+    """Return centered analytical OLS ``y = intercept + slope * x`` statistics with Student-t CIs."""
+    return _ols_line(x, y, confidence_level=confidence_level)
 
 
 def _interior_peak_1d(q: np.ndarray, y: np.ndarray) -> tuple[float | None, float | None, bool]:
@@ -120,7 +71,12 @@ def compute_dynamical_scaling_collapse(
     gamma = float(furukawa_gamma) if furukawa_gamma is not None else float(int(furukawa_d) + 1)
     if not math.isfinite(gamma) or gamma <= 0.0:
         raise ValueError("furukawa_gamma must be finite and positive")
+    late_frac = float(late_fraction)
+    if not math.isfinite(late_frac) or not (0.0 < late_frac <= 1.0):
+        raise ValueError("late_fraction must be finite and in (0, 1]")
 
+    if isinstance(I_series, (str, bytes)):
+        raise ValueError("I_series must be a 2D array or sequence of 1D arrays")
     I_raw = np.asarray(I_series, dtype=float) if not isinstance(I_series, (list, tuple)) else I_series
     if isinstance(I_raw, np.ndarray) and I_raw.ndim == 2:
         n_frames = I_raw.shape[0]
@@ -133,16 +89,29 @@ def compute_dynamical_scaling_collapse(
     if n_frames == 0:
         raise ValueError("I_series must contain at least one curve")
 
-    q_arr_raw = np.asarray(q_series, dtype=float) if not isinstance(q_series, (list, tuple)) else q_series
-    if isinstance(q_arr_raw, np.ndarray) and q_arr_raw.ndim == 1:
-        q_list = [q_arr_raw] * n_frames
-    elif isinstance(q_arr_raw, np.ndarray) and q_arr_raw.ndim == 2 and q_arr_raw.shape[0] == n_frames:
-        q_list = [q_arr_raw[i] for i in range(n_frames)]
-    elif isinstance(q_series, Sequence) and len(q_series) == n_frames:
-        q_list = [np.asarray(arr, dtype=float) for arr in q_series]
-    elif isinstance(q_series, Sequence) and len(q_series) > 0 and isinstance(q_series[0], (int, float, np.number)):
-        q_shared = np.asarray(q_series, dtype=float)
-        q_list = [q_shared] * n_frames
+    if isinstance(q_series, (str, bytes)):
+        raise ValueError("q_series must be a shared 1D array or match I_series length")
+    if isinstance(q_series, np.ndarray):
+        q_arr_raw = np.asarray(q_series, dtype=float)
+        if q_arr_raw.ndim == 1:
+            q_list = [q_arr_raw] * n_frames
+        elif q_arr_raw.ndim == 2 and q_arr_raw.shape[0] == n_frames:
+            q_list = [q_arr_raw[i] for i in range(n_frames)]
+        else:
+            raise ValueError("q_series must be a shared 1D array or match I_series length")
+    elif isinstance(q_series, Sequence) and len(q_series) > 0:
+        if (
+            isinstance(q_series[0], (int, float, np.number))
+            and not isinstance(q_series[0], (bool, np.bool_))
+        ):
+            q_shared = np.asarray(q_series, dtype=float)
+            if q_shared.ndim != 1:
+                raise ValueError("q_series must be a shared 1D array or match I_series length")
+            q_list = [q_shared] * n_frames
+        elif len(q_series) == n_frames:
+            q_list = [np.asarray(arr, dtype=float) for arr in q_series]
+        else:
+            raise ValueError("q_series must be a shared 1D array or match I_series length")
     else:
         raise ValueError("q_series must be a shared 1D array or match I_series length")
 
@@ -259,11 +228,17 @@ def compute_dynamical_scaling_collapse(
         x_obs = qu / q_char
         F_obs = (q_char ** 3) * I_pos / q_inv
         F_interp = np.interp(xg, x_obs, F_obs, left=np.nan, right=np.nan)
-        I_at_qc = float(np.interp(q_char, qu, I_pos))
-        if I_at_qc > 0.0 and math.isfinite(I_at_qc):
-            F_pk_interp = np.interp(xg, x_obs, I_pos / I_at_qc, left=np.nan, right=np.nan)
+        # Furukawa peak-normalized scaling F_pk(q / q_peak) = I(q) / I_peak uses
+        # each frame's true interior peak when available so peak-shape comparison
+        # stays aligned at x = 1 even when q_mode='q1' shifts q_char > q_peak.
+        if q_pk is not None and I_pk is not None and q_pk > 0.0 and I_pk > 0.0:
+            F_pk_interp = np.interp(xg, qu / q_pk, I_pos / I_pk, left=np.nan, right=np.nan)
         else:
-            F_pk_interp = np.full_like(xg, np.nan)
+            I_at_qc = float(np.interp(q_char, qu, I_pos))
+            if I_at_qc > 0.0 and math.isfinite(I_at_qc):
+                F_pk_interp = np.interp(xg, x_obs, I_pos / I_at_qc, left=np.nan, right=np.nan)
+            else:
+                F_pk_interp = np.full_like(xg, np.nan)
 
         valid_indices.append(idx)
         f_lmk_rows.append(F_interp)
@@ -293,11 +268,14 @@ def compute_dynamical_scaling_collapse(
             "n_frames_valid": len(valid_indices),
             "q_mode": mode,
             "furukawa_gamma": gamma,
+            "q1_over_qpeak": None,
+            "furukawa_x_scale": None,
             "x_grid": _finite_list(xg),
             "frames": frame_records,
             "F_master": None,
             "F_master_std": None,
             "F_furukawa": _finite_list((1.0 + 0.5 * gamma) * (xg ** 2) / (0.5 * gamma + (xg ** (2.0 + gamma)))),
+            "F_furukawa_aligned": None,
             "collapse_cv_all": None,
             "collapse_cv_late": None,
             "furukawa_peak_rms": None,
@@ -324,10 +302,19 @@ def compute_dynamical_scaling_collapse(
         return mean_v, std_v, _finite(cv)
 
     F_master, F_std, cv_all = _collapse_stats(F_mat)
-    n_late = max(2, min(len(valid_indices), int(math.ceil(float(late_fraction) * len(valid_indices)))))
-    F_late_mean, _, cv_late = _collapse_stats(F_mat[-n_late:])
+    n_late = max(2, min(len(valid_indices), int(math.ceil(late_frac * len(valid_indices)))))
+    valid_times = [t_arr[i] for i in valid_indices]
+    if all(math.isfinite(float(tv)) for tv in valid_times):
+        chrono_order = sorted(
+            range(len(valid_indices)),
+            key=lambda pos: (float(valid_times[pos]), valid_indices[pos]),
+        )
+        late_rows = chrono_order[-n_late:]
+    else:
+        late_rows = list(range(len(valid_indices) - n_late, len(valid_indices)))
+    F_late_mean, _, cv_late = _collapse_stats(F_mat[late_rows])
     _, _, cv_peak_all = _collapse_stats(F_pk_mat)
-    _, _, cv_peak_late = _collapse_stats(F_pk_mat[-n_late:])
+    F_pk_late_mean, _, cv_peak_late = _collapse_stats(F_pk_mat[late_rows])
     F_pk_master = np.full(xg.shape, np.nan, dtype=float)
     ok_pk = np.sum(np.isfinite(F_pk_mat), axis=0) >= 2
     if np.any(ok_pk):
@@ -336,14 +323,40 @@ def compute_dynamical_scaling_collapse(
         if math.isfinite(pk_max) and pk_max > 0.0:
             F_pk_master[ok_pk] = F_pk_master[ok_pk] / pk_max
 
+    # Track the ratio q1 / q_peak across frames with an interior peak.
+    q1_over_qpeak_vals: list[float] = []
+    qchar_over_qpeak_vals: list[float] = []
+    for idx in valid_indices:
+        rec = frame_records[idx]
+        qpk_v = rec.get("q_peak")
+        q1_v = rec.get("q1")
+        qc_v = rec.get("q_char")
+        if qpk_v is not None and qpk_v > 0.0:
+            if q1_v is not None and q1_v > 0.0:
+                q1_over_qpeak_vals.append(float(q1_v) / float(qpk_v))
+            if qc_v is not None and qc_v > 0.0:
+                qchar_over_qpeak_vals.append(float(qc_v) / float(qpk_v))
+    q1_over_qpeak = _finite(float(np.median(q1_over_qpeak_vals))) if q1_over_qpeak_vals else None
+    furukawa_x_scale = (
+        1.0
+        if mode == "q_peak"
+        else (float(np.median(qchar_over_qpeak_vals)) if qchar_over_qpeak_vals else 1.0)
+    )
+
     F_furukawa = (1.0 + 0.5 * gamma) * (xg ** 2) / (0.5 * gamma + (xg ** (2.0 + gamma)))
+    x_aligned = xg * furukawa_x_scale
+    F_furukawa_aligned = (1.0 + 0.5 * gamma) * (x_aligned ** 2) / (0.5 * gamma + (x_aligned ** (2.0 + gamma)))
     furukawa_rms: float | None = None
     f_cmp = ok_pk & np.isfinite(F_pk_master) & (xg >= 0.45) & (xg <= 2.2)
     if np.sum(f_cmp) >= 5:
         furukawa_rms = _finite(math.sqrt(float(np.mean((F_pk_master[f_cmp] - F_furukawa[f_cmp]) ** 2))))
 
-    # Asymptotic log-log scaling slopes on collapsed late master curve (fall back to all)
-    F_slope_ref = np.where(np.isfinite(F_late_mean), F_late_mean, F_master)
+    # Asymptotic log-log scaling slopes on collapsed late peak-aligned master curve
+    # (fall back to all-frame peak-norm or LMK master curve when peaks are absent).
+    if qchar_over_qpeak_vals:
+        F_slope_ref = np.where(np.isfinite(F_pk_late_mean), F_pk_late_mean, F_pk_master)
+    else:
+        F_slope_ref = np.where(np.isfinite(F_late_mean), F_late_mean, F_master)
     low_m = np.isfinite(F_slope_ref) & (F_slope_ref > 0.0) & (xg >= 0.45) & (xg <= 0.85)
     high_m = np.isfinite(F_slope_ref) & (F_slope_ref > 0.0) & (xg >= 1.35) & (xg <= 2.30)
     low_ols = _ols_simple(np.log(xg[low_m]), np.log(F_slope_ref[low_m])) if np.sum(low_m) >= 3 else {"slope": None, "r_squared": None}
@@ -356,6 +369,8 @@ def compute_dynamical_scaling_collapse(
         "n_late_frames": n_late,
         "q_mode": mode,
         "furukawa_gamma": gamma,
+        "q1_over_qpeak": q1_over_qpeak,
+        "furukawa_x_scale": _finite(furukawa_x_scale),
         "x_grid": _finite_list(xg),
         "frames": frame_records,
         "F_master": _finite_list(F_master),
@@ -363,6 +378,7 @@ def compute_dynamical_scaling_collapse(
         "F_late_master": _finite_list(F_late_mean),
         "F_peak_norm_master": _finite_list(F_pk_master),
         "F_furukawa": _finite_list(F_furukawa),
+        "F_furukawa_aligned": _finite_list(F_furukawa_aligned),
         "collapse_cv_all": cv_all,
         "collapse_cv_late": cv_late,
         "collapse_cv_peak_all": cv_peak_all,
@@ -408,7 +424,8 @@ def analyze_joint_spinodal_exponents(
         or t_arr.size == 0
     ):
         raise ValueError("times, q_char, I_peak, and Q_inv must be non-empty matching 1D arrays")
-    if not (0.0 < float(confidence_level) < 1.0):
+    cl = float(confidence_level)
+    if not math.isfinite(cl) or not (0.0 < cl < 1.0):
         raise ValueError("confidence_level must lie in (0, 1)")
 
     mask = (
@@ -715,6 +732,9 @@ def analyze_khachaturyan_complex_scaling(
     W_arr = np.asarray(W_lateral_nm, dtype=float)
     if L_arr.ndim != 1 or W_arr.shape != L_arr.shape or L_arr.size == 0:
         raise ValueError("L_star_nm and W_lateral_nm must be non-empty matching 1D arrays")
+    cl = float(confidence_level)
+    if not math.isfinite(cl) or not (0.0 < cl < 1.0):
+        raise ValueError("confidence_level must lie in (0, 1)")
 
     mask = np.isfinite(L_arr) & (L_arr > 0.0) & np.isfinite(W_arr) & (W_arr > 0.0)
     Lu = L_arr[mask]
@@ -735,7 +755,9 @@ def analyze_khachaturyan_complex_scaling(
             "flags": ["no_valid_L_W_pairs"],
         })
 
-    r1_all = np.where(mask, (L_arr ** 2) / np.where(mask, W_arr, 1.0), np.nan)
+    L_safe = np.where(mask, L_arr, 0.0)
+    W_safe = np.where(mask, W_arr, 1.0)
+    r1_all = np.where(mask, (L_safe ** 2) / W_safe, np.nan)
     r1_u = (Lu ** 2) / Wu
     med_r1 = float(np.median(r1_u))
     q25, q75 = float(np.percentile(r1_u, 25.0)), float(np.percentile(r1_u, 75.0))
