@@ -13,29 +13,35 @@ Design invariants
    ``psutil`` so ``bsaxs --help``, ``bsaxs describe``, and ``bsaxs doctor`` stay
    fast and dependency-free.
 2. **Discrete GPU priority**: discrete NVIDIA GPUs (RTX / GTX / GeForce / Quadro /
-   Tesla / Blackwell ``sm_120``) always outrank integrated GPUs such as AMD
-   ``gfx1036`` (1 CU) or Intel UHD/Iris regardless of reported shared memory size.
-   Under ``device="auto"``, 1-2 CU integrated GPUs are never auto-selected.
-3. **Blackwell (RTX 5060 Ti ``sm_120``) forward compatibility**: backend probe order
-   is ``cupy`` -> ``torch.cuda`` (with live kernel smoke-test catching arch mismatch)
-   -> ``pyopencl`` (NVIDIA driver JIT works on GTX 1070 today and RTX 5060 Ti day-1)
-   -> ``numpy`` CPU fallback.  Unavailable or incompatible GPUs fall back gracefully
-   without crashing.
-4. **Scientific parity**: all GPU kernels accumulate sums in float64 (when supported)
-   with exact bin-edge parity against the NumPy reference paths and never invent
-   masked pixels or alter scientific semantics.
+   Tesla / Blackwell ``sm_120``) always outrank integrated GPUs such as 1–2 CU
+   AMD/Intel display GPUs regardless of reported shared system memory size.
+   Under ``device="auto"``, low-CU integrated GPUs are never auto-selected.
+3. **Architecture-agnostic GPU compatibility**: backend probe order is
+   ``cupy`` -> ``torch.cuda`` (with live kernel smoke-test catching architecture
+   mismatch) -> ``pyopencl`` (NVIDIA driver JIT compiles at runtime for the
+   installed device without static arch rebuilds) -> ``numpy`` CPU fallback.
+   Unavailable or incompatible GPUs fall back gracefully without crashing.
+4. **Scientific parity & honest execution telemetry**: all GPU kernels accumulate
+   sums in float64 (when supported) with exact bin-edge parity against the NumPy
+   reference paths, never invent masked pixels or alter scientific semantics, and
+   record their actual runtime backend (reporting ``"cpu"`` whenever zero GPU
+   kernels executed).
 """
 
 from __future__ import annotations
 
+import ast
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import importlib.util
 import math
 import os
+from pathlib import Path
 import platform
 import re
+import sys
 import threading
 import time
 from typing import Any
@@ -202,6 +208,8 @@ class ComputeCapabilities:
     preferred_backend: str
     blackwell_sm120_ready: bool
     blackwell_readiness_notes: tuple[str, ...]
+    total_ram_mb: int = 0
+    available_ram_mb: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -210,6 +218,8 @@ class ComputeCapabilities:
                 "logical_cores": self.logical_cores,
                 "model": self.cpu_model,
                 "recommended_workers": self.recommended_workers,
+                "total_ram_mb": self.total_ram_mb,
+                "available_ram_mb": self.available_ram_mb,
             },
             "cuda": {
                 "cupy_available": self.cupy_available,
@@ -283,6 +293,250 @@ class ComputePolicy:
 _CAPABILITY_LOCK = threading.RLock()
 _CACHED_CAPABILITIES: ComputeCapabilities | None = None
 _THREAD_POLICY = threading.local()
+_THREAD_TRACKERS = threading.local()
+_GPU_BACKENDS = frozenset({"opencl", "cupy", "torch_cuda"})
+_DEFAULT_RAM_MB_PER_WORKER = 512
+_DEFAULT_VRAM_MB_PER_WORKER = 512
+
+
+def _current_requested_backend(
+    backend: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the normalized requested backend without triggering hardware probes."""
+
+    source_env = os.environ if env is None else env
+    raw_backend = (
+        backend
+        if backend is not None
+        else getattr(_THREAD_POLICY, "backend", None)
+        or source_env.get(ENV_COMPUTE_BACKEND, "auto")
+    )
+    return normalize_compute_backend(raw_backend)
+
+
+class ComputeExecutionTracker:
+    """Thread-safe recorder for actual runtime GPU vs CPU kernel executions.
+
+    Invariant
+    ---------
+    If ``gpu_ops_executed == 0``, :meth:`summary` ALWAYS reports
+    ``actual_backend == "cpu"`` and ``gpu_device is None`` regardless of what
+    backend was requested or probed.
+    """
+
+    def __init__(
+        self,
+        *,
+        requested_backend: str | None = None,
+        workers_used: int = 1,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.requested_backend = _current_requested_backend(requested_backend)
+        self.workers_used = max(1, int(workers_used))
+        self._gpu_ops_executed = 0
+        self._cpu_ops_executed = 0
+        self._backend_counts: dict[str, int] = {}
+        self._gpu_devices: list[str] = []
+        self._fallback_reasons: list[str] = []
+
+    def set_workers_used(self, workers: int) -> None:
+        with self._lock:
+            self.workers_used = max(1, int(workers))
+
+    def record(
+        self,
+        op_name: str,
+        *,
+        actual_backend: str,
+        requested_backend: str | None = None,
+        device_name: str | None = None,
+        fallback_reason: str | None = None,
+        n_pixels: int | None = None,
+    ) -> None:
+        """Record one completed compute operation's actual runtime execution."""
+
+        del op_name, n_pixels
+        backend_tok = str(actual_backend or "cpu").strip().lower()
+        is_gpu = backend_tok in _GPU_BACKENDS
+        eff_backend = backend_tok if is_gpu else "cpu"
+        with self._lock:
+            if requested_backend is not None and not self.requested_backend:
+                self.requested_backend = normalize_compute_backend(requested_backend)
+            if is_gpu:
+                self._gpu_ops_executed += 1
+                self._backend_counts[eff_backend] = self._backend_counts.get(eff_backend, 0) + 1
+                if device_name:
+                    dev_str = str(device_name).strip()
+                    if dev_str and dev_str not in self._gpu_devices:
+                        self._gpu_devices.append(dev_str)
+            else:
+                self._cpu_ops_executed += 1
+                self._backend_counts["cpu"] = self._backend_counts.get("cpu", 0) + 1
+            if fallback_reason:
+                reason_str = str(fallback_reason).strip()
+                if reason_str and reason_str not in self._fallback_reasons:
+                    self._fallback_reasons.append(reason_str)
+
+    def _merge_unlocked(self, other: ComputeExecutionTracker | Mapping[str, Any]) -> None:
+        if isinstance(other, ComputeExecutionTracker):
+            if other is self:
+                return
+            with other._lock:
+                gpu_ops = int(other._gpu_ops_executed)
+                cpu_ops = int(other._cpu_ops_executed)
+                b_counts = dict(other._backend_counts)
+                devices = list(other._gpu_devices) if gpu_ops > 0 else []
+                reasons = list(other._fallback_reasons)
+        elif isinstance(other, Mapping):
+            gpu_ops = max(0, int(other.get("gpu_ops_executed", 0) or 0))
+            cpu_ops = max(0, int(other.get("cpu_ops_executed", 0) or 0))
+            b_counts = {}
+            raw_actual = str(other.get("actual_backend", "cpu") or "cpu").strip().lower()
+            if gpu_ops > 0 and raw_actual in _GPU_BACKENDS:
+                b_counts[raw_actual] = gpu_ops
+            elif gpu_ops > 0:
+                b_counts["opencl"] = gpu_ops
+            if cpu_ops > 0:
+                b_counts["cpu"] = cpu_ops
+            raw_dev = other.get("gpu_device")
+            devices = []
+            if gpu_ops > 0 and isinstance(raw_dev, str) and raw_dev.strip():
+                for part in raw_dev.split(","):
+                    tok = part.strip()
+                    if tok and tok not in devices:
+                        devices.append(tok)
+            raw_reasons = other.get("fallback_reasons") or ()
+            reasons = [str(r).strip() for r in raw_reasons if str(r).strip()]
+        else:
+            return
+
+        self._gpu_ops_executed += gpu_ops
+        self._cpu_ops_executed += cpu_ops
+        for key, count in b_counts.items():
+            if count > 0:
+                self._backend_counts[key] = self._backend_counts.get(key, 0) + int(count)
+        for dev in devices:
+            if dev not in self._gpu_devices:
+                self._gpu_devices.append(dev)
+        for reason in reasons:
+            if reason not in self._fallback_reasons:
+                self._fallback_reasons.append(reason)
+
+    def merge(
+        self,
+        other: ComputeExecutionTracker | Mapping[str, Any] | None,
+        *,
+        propagate: bool = False,
+    ) -> None:
+        """Aggregate another tracker or serialized ``summary()`` dict into this tracker."""
+
+        if other is None:
+            return
+        with self._lock:
+            self._merge_unlocked(other)
+        if propagate:
+            stack = getattr(_THREAD_TRACKERS, "stack", None)
+            if stack:
+                for parent in list(stack):
+                    if parent is not self and parent is not other:
+                        parent.merge(other, propagate=False)
+
+    def summary(
+        self,
+        *,
+        workers_used: int | None = None,
+        requested_backend: str | None = None,
+    ) -> dict[str, Any]:
+        """Return an honest JSON-safe execution summary.
+
+        Whenever ``gpu_ops_executed == 0``, ``actual_backend`` is strictly
+        ``"cpu"`` and ``gpu_device`` is ``None``.
+        """
+
+        with self._lock:
+            req = (
+                normalize_compute_backend(requested_backend)
+                if requested_backend is not None
+                else self.requested_backend
+            )
+            eff_workers = self.workers_used if workers_used is None else max(1, int(workers_used))
+            gpu_ops = int(self._gpu_ops_executed)
+            cpu_ops = int(self._cpu_ops_executed)
+            if gpu_ops <= 0:
+                actual_backend = "cpu"
+                gpu_device: str | None = None
+            else:
+                gpu_items = [
+                    (bk, cnt)
+                    for bk, cnt in self._backend_counts.items()
+                    if bk in _GPU_BACKENDS and cnt > 0
+                ]
+                actual_backend = (
+                    max(gpu_items, key=lambda item: item[1])[0] if gpu_items else "opencl"
+                )
+                gpu_device = ", ".join(self._gpu_devices) if self._gpu_devices else None
+            return {
+                "requested_backend": req,
+                "actual_backend": actual_backend,
+                "gpu_device": gpu_device,
+                "gpu_ops_executed": gpu_ops,
+                "cpu_ops_executed": cpu_ops,
+                "fallback_reasons": list(self._fallback_reasons),
+                "workers_used": int(eff_workers),
+            }
+
+
+def record_compute_execution(
+    op_name: str,
+    *,
+    actual_backend: str,
+    requested_backend: str | None = None,
+    device_name: str | None = None,
+    fallback_reason: str | None = None,
+    n_pixels: int | None = None,
+) -> None:
+    """Record one kernel execution into all active trackers on the current thread."""
+
+    stack = getattr(_THREAD_TRACKERS, "stack", None)
+    if not stack:
+        return
+    for tracker in tuple(stack):
+        tracker.record(
+            op_name,
+            actual_backend=actual_backend,
+            requested_backend=requested_backend,
+            device_name=device_name,
+            fallback_reason=fallback_reason,
+            n_pixels=n_pixels,
+        )
+
+
+@contextmanager
+def track_compute_execution(
+    *,
+    requested_backend: str | None = None,
+    workers_used: int = 1,
+) -> Iterator[ComputeExecutionTracker]:
+    """Context manager tracking every actual GPU/CPU kernel execution in scope."""
+
+    tracker = ComputeExecutionTracker(
+        requested_backend=requested_backend,
+        workers_used=workers_used,
+    )
+    stack = getattr(_THREAD_TRACKERS, "stack", None)
+    if stack is None:
+        stack = []
+        _THREAD_TRACKERS.stack = stack
+    stack.append(tracker)
+    try:
+        yield tracker
+    finally:
+        if stack and stack[-1] is tracker:
+            stack.pop()
+        elif tracker in stack:
+            stack.remove(tracker)
 
 
 def normalize_compute_backend(value: str | None) -> str:
@@ -347,8 +601,8 @@ def classify_gpu_device(
         if compute_units <= 0 or compute_units >= 4:
             return True, False, False
 
-    # AMD/Intel OpenCL GPU with <= 2 compute units (e.g. Ryzen 9950X3D gfx1036 1 CU)
-    # is an integrated display iGPU, never a discrete compute accelerator.
+    # AMD/Intel OpenCL GPU with <= 2 compute units is an integrated display iGPU,
+    # never a discrete compute accelerator.
     if compute_units > 0 and compute_units <= 2 and (
         "amd" in combined or "advanced micro devices" in combined or "intel" in combined
     ):
@@ -368,8 +622,7 @@ def score_gpu_device(device: GPUDeviceInfo) -> tuple[int, int, int, int, int, in
 
     Discrete NVIDIA GPUs strictly outrank discrete non-NVIDIA GPUs, which
     strictly outrank unknown/integrated GPUs.  Shared system memory on an
-    integrated GPU (e.g. 36 GB on AMD ``gfx1036``) can NEVER outweigh the
-    discrete tier or compute-unit count.
+    integrated GPU can NEVER outweigh the discrete tier or compute-unit count.
     """
 
     is_gpu = 1 if "GPU" in str(device.device_type).upper() else 0
@@ -465,8 +718,65 @@ def select_gpu_device(
     return matches[0] if matches else None
 
 
+def _query_host_memory_mb() -> tuple[int, int]:
+    """Query ``(total_ram_mb, available_ram_mb)`` dynamically without heavy top-level imports."""
+
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        vm = psutil.virtual_memory()
+        total_mb = int(vm.total) // (1024 * 1024)
+        avail_mb = int(vm.available) // (1024 * 1024)
+        return max(0, total_mb), max(0, avail_mb)
+    except Exception:
+        pass
+
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                total_mb = int(stat.ullTotalPhys) // (1024 * 1024)
+                avail_mb = int(stat.ullAvailPhys) // (1024 * 1024)
+                return max(0, total_mb), max(0, avail_mb)
+        except Exception:
+            pass
+
+    if hasattr(os, "sysconf"):
+        try:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+            total_mb = (page_size * phys_pages) // (1024 * 1024)
+            avail_mb = total_mb
+            try:
+                avail_pages = int(os.sysconf("SC_AVPHYS_PAGES"))
+                avail_mb = (page_size * avail_pages) // (1024 * 1024)
+            except Exception:
+                pass
+            return max(0, total_mb), max(0, avail_mb)
+        except Exception:
+            pass
+
+    return 0, 0
+
+
 def detect_cpu_topology() -> dict[str, Any]:
-    """Detect physical/logical CPU counts and recommended worker count."""
+    """Detect physical/logical CPU counts, host RAM, and dynamic recommended workers."""
 
     logical = os.cpu_count() or 1
     physical: int | None = None
@@ -478,14 +788,23 @@ def detect_cpu_topology() -> dict[str, Any]:
         physical = None
     if physical is None or physical < 1:
         physical = max(1, logical // 2) if logical >= 4 else logical
-    # Cap auto worker pool to physical cores (Ryzen 9950X3D -> 16 workers, leaving
-    # 16 hyperthreads for OS/I/O/GPU driver dispatch without BLAS oversubscription).
-    recommended = max(1, min(int(physical), 32))
+
+    total_ram_mb, available_ram_mb = _query_host_memory_mb()
+    # Size auto worker pool dynamically from physical cores and available host RAM
+    # (leaving SMT/hyperthreads for OS/I/O/GPU dispatch and avoiding memory pressure).
+    ram_budget_workers = (
+        max(1, available_ram_mb // _DEFAULT_RAM_MB_PER_WORKER)
+        if available_ram_mb > 0
+        else int(physical)
+    )
+    recommended = max(1, min(int(physical), int(ram_budget_workers)))
     cpu_model = platform.processor() or platform.machine() or "unknown"
     return {
         "physical_cores": int(physical),
         "logical_cores": int(logical),
         "cpu_model": str(cpu_model),
+        "total_ram_mb": int(total_ram_mb),
+        "available_ram_mb": int(available_ram_mb),
         "recommended_workers": int(recommended),
     }
 
@@ -496,13 +815,17 @@ def resolve_workers(
     n_tasks: int | None = None,
     allow_zero_auto: bool = True,
     env: Mapping[str, str] | None = None,
+    gpu_memory_mb: int | None = None,
+    per_worker_ram_mb: int = _DEFAULT_RAM_MB_PER_WORKER,
+    per_worker_vram_mb: int = _DEFAULT_VRAM_MB_PER_WORKER,
 ) -> int:
-    """Resolve worker count from explicit argument, ``SAXS_WORKERS``, or CPU cores.
+    """Resolve worker count from explicit argument, ``SAXS_WORKERS``, or host resources.
 
     - Explicit integer ``workers >= 1`` (including ``workers=1``) is returned verbatim
       (optionally capped by ``n_tasks`` only when ``auto`` is requested).
     - ``"auto"`` or ``None`` (or ``0`` when ``allow_zero_auto=True``) checks
-      ``SAXS_WORKERS`` and otherwise sizes to physical CPU cores.
+      ``SAXS_WORKERS`` and otherwise sizes dynamically from physical CPU cores,
+      available host RAM, and optional queried GPU VRAM capacity.
     - Negative integers or invalid strings raise ``ValueError``.
     """
 
@@ -560,6 +883,7 @@ def resolve_workers(
 
     if is_auto:
         env_raw = str(source_env.get(ENV_WORKERS, "auto") or "auto").strip().lower()
+        env_pinned = False
         if env_raw not in {"", "auto"}:
             try:
                 env_val = int(env_raw)
@@ -567,10 +891,30 @@ def resolve_workers(
                 env_val = 0
             if env_val >= 1:
                 chosen = env_val
+                env_pinned = True
             else:
-                chosen = int(detect_cpu_topology()["recommended_workers"])
+                topo = detect_cpu_topology()
+                chosen = int(topo["physical_cores"])
+                avail_ram = int(topo.get("available_ram_mb", 0) or 0)
+                if avail_ram > 0 and per_worker_ram_mb > 0:
+                    chosen = max(1, min(chosen, avail_ram // int(per_worker_ram_mb)))
         else:
-            chosen = int(detect_cpu_topology()["recommended_workers"])
+            topo = detect_cpu_topology()
+            chosen = int(topo["physical_cores"])
+            avail_ram = int(topo.get("available_ram_mb", 0) or 0)
+            if avail_ram > 0 and per_worker_ram_mb > 0:
+                chosen = max(1, min(chosen, avail_ram // int(per_worker_ram_mb)))
+        if (
+            not env_pinned
+            and gpu_memory_mb is not None
+            and int(gpu_memory_mb) > 0
+            and int(per_worker_vram_mb) > 0
+        ):
+            # Reserve 20% VRAM headroom for OS/driver allocations; size dynamically
+            # from the queried device memory without hardcoding any GPU SKU capacity.
+            usable_vram = int(int(gpu_memory_mb) * 0.8)
+            vram_cap = max(1, usable_vram // int(per_worker_vram_mb))
+            chosen = max(1, min(chosen, vram_cap))
         if n_tasks is not None and n_tasks >= 1:
             return max(1, min(chosen, int(n_tasks)))
         return max(1, chosen)
@@ -597,14 +941,19 @@ def apply_worker_blas_guard() -> dict[str, str]:
 def worker_process_initializer(
     compute_backend: str | None = None,
     gpu_device: str | None = None,
+    cached_capabilities: ComputeCapabilities | None = None,
 ) -> None:
     """Top-level Windows spawn-safe initializer for ``ProcessPoolExecutor`` pools."""
 
+    global _CACHED_CAPABILITIES
     apply_worker_blas_guard()
     if compute_backend is not None:
         os.environ[ENV_COMPUTE_BACKEND] = str(compute_backend)
     if gpu_device is not None:
         os.environ[ENV_GPU_DEVICE] = str(gpu_device)
+    if cached_capabilities is not None:
+        with _CAPABILITY_LOCK:
+            _CACHED_CAPABILITIES = cached_capabilities
 
 
 def _probe_cupy() -> tuple[bool, bool, str | None, str | None, tuple[GPUDeviceInfo, ...]]:
@@ -676,6 +1025,53 @@ def _probe_cupy() -> tuple[bool, bool, str | None, str | None, tuple[GPUDeviceIn
     return True, usable, version, smoke_err, tuple(rank_gpu_devices(devices))
 
 
+def _inspect_torch_cpu_only_fast() -> tuple[bool, str | None]:
+    """Fast-path check for CPU-only PyTorch wheels without loading native DLLs.
+
+    Returns ``(is_definitely_cpu_only, version_str)`` only when ``torch`` is not
+    already loaded in ``sys.modules`` and ``torch/version.py`` explicitly sets
+    ``cuda = None``.  CUDA-enabled installs proceed to full import + smoke-test.
+    """
+
+    if "torch" in sys.modules:
+        return False, None
+    try:
+        spec = importlib.util.find_spec("torch")
+    except Exception:
+        return False, None
+    if spec is None or not spec.origin:
+        return False, None
+    ver_path = Path(spec.origin).parent / "version.py"
+    if not ver_path.is_file():
+        return False, None
+    try:
+        tree = ast.parse(ver_path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return False, None
+    parsed_version: str | None = None
+    cuda_seen = False
+    cuda_value: Any = object()
+    for node in tree.body:
+        target_name: str | None = None
+        val_node: ast.AST | None = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            val_node = node.value
+        if target_name is None or val_node is None:
+            continue
+        if target_name == "__version__" and isinstance(val_node, ast.Constant) and isinstance(val_node.value, str):
+            parsed_version = val_node.value
+        elif target_name == "cuda" and isinstance(val_node, ast.Constant):
+            cuda_seen = True
+            cuda_value = val_node.value
+    if cuda_seen and cuda_value is None and parsed_version:
+        return True, parsed_version
+    return False, None
+
+
 def _probe_torch() -> tuple[
     bool,
     bool,
@@ -686,6 +1082,9 @@ def _probe_torch() -> tuple[
     str | None,
     tuple[GPUDeviceInfo, ...],
 ]:
+    fast_cpu, fast_ver = _inspect_torch_cpu_only_fast()
+    if fast_cpu:
+        return True, False, False, fast_ver, None, (), "PyTorch built without CUDA", ()
     try:
         import torch  # type: ignore[import-not-found]
     except Exception as exc:
@@ -908,32 +1307,54 @@ def detect_compute_capabilities(*, force_refresh: bool = False) -> ComputeCapabi
 
         notes: list[str] = []
         blackwell_ready = False
+        host_gpu = (
+            select_gpu_device(cupy_devs, "auto")
+            if cupy_usable
+            else select_gpu_device(torch_devs, "auto")
+            if torch_cuda_usable
+            else ocl_sel
+        )
+        host_is_blackwell = bool(
+            host_gpu is not None
+            and (
+                (host_gpu.compute_capability is not None and host_gpu.compute_capability[0] >= 12)
+                or any(tok in host_gpu.name.lower() for tok in ("blackwell", "5060", "5070", "5080", "5090", "b100", "b200"))
+            )
+        )
         if ocl_sel is not None and ocl_sel.is_nvidia:
             blackwell_ready = True
-            notes.append(
-                f"PyOpenCL NVIDIA driver JIT active ({ocl_sel.name}, driver {ocl_sel.driver_version or 'unknown'}): "
-                "day-1 compatible with RTX 5060 Ti (sm_120) without binary arch rebuild."
-            )
+            if host_is_blackwell:
+                notes.append(
+                    f"Verified active host Blackwell GPU via PyOpenCL NVIDIA driver JIT: "
+                    f"{ocl_sel.name} ({ocl_sel.memory_mb} MB, driver {ocl_sel.driver_version or 'unknown'})."
+                )
+            else:
+                notes.append(
+                    f"Verified active host GPU: {ocl_sel.name} ({ocl_sel.memory_mb} MB, "
+                    f"driver {ocl_sel.driver_version or 'unknown'}) via PyOpenCL NVIDIA driver JIT. "
+                    "Target Blackwell (sm_120) hardware is not installed on this host (unverified on physical target); "
+                    "driver-JIT OpenCL requires no static binary arch rebuild."
+                )
         if cupy_usable:
             blackwell_ready = True
-            notes.append(f"CuPy {cupy_ver} CUDA runtime smoke-test passed.")
+            notes.append(f"CuPy {cupy_ver} CUDA runtime smoke-test passed on host GPU.")
         if any("120" in a or "12.0" in a for a in torch_arches):
             blackwell_ready = True
             notes.append(f"PyTorch {torch_ver} includes sm_120/Blackwell kernels.")
         elif torch_avail and not torch_cuda_avail:
             notes.append(
-                f"PyTorch {torch_ver} is CPU-only; install cu128+ wheel for native RTX 5060 Ti torch.cuda "
-                "(PyOpenCL GPU acceleration remains active automatically)."
+                f"PyTorch {torch_ver} is CPU-only; native CUDA builds with sm_120 support are optional "
+                "when targeting Blackwell GPUs (PyOpenCL GPU path remains active)."
             )
         elif torch_cuda_avail and not torch_cuda_usable:
             notes.append(
-                f"PyTorch CUDA {torch_cuda_ver} failed kernel smoke-test (likely sm_120 arch mismatch); "
+                f"PyTorch CUDA {torch_cuda_ver} failed live kernel smoke-test (likely architecture mismatch); "
                 "falling back cleanly to PyOpenCL/CPU."
             )
         if not blackwell_ready:
             notes.append(
-                "No discrete NVIDIA GPU backend active; install pyopencl (or CuPy / PyTorch cu128+) "
-                "for RTX 5060 Ti acceleration."
+                "No discrete NVIDIA GPU backend active on this host; install pyopencl "
+                "(or a CUDA-matched CuPy/PyTorch build) for NVIDIA GPU acceleration."
             )
 
         caps = ComputeCapabilities(
@@ -966,6 +1387,8 @@ def detect_compute_capabilities(*, force_refresh: bool = False) -> ComputeCapabi
             preferred_backend=preferred,
             blackwell_sm120_ready=blackwell_ready,
             blackwell_readiness_notes=tuple(notes),
+            total_ram_mb=cpu["total_ram_mb"],
+            available_ram_mb=cpu["available_ram_mb"],
         )
         _CACHED_CAPABILITIES = caps
         return caps
@@ -1672,8 +2095,15 @@ class _OpenCLRuntime:
         self.queue = cl.CommandQueue(self.ctx)
         self.local_mem_bytes = int(getattr(dev, "local_mem_size", 32768) or 32768)
         self.lock = threading.Lock()
-        self._geom_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
-        self._max_cache_entries = 8
+        self._geom_cache: OrderedDict[tuple[Any, ...], tuple[Any, int, Any]] = OrderedDict()
+        self._geom_cache_bytes = 0
+        # Derive device buffer cache budget dynamically from queried VRAM (5%, 64-1024 MiB)
+        vram_bytes = max(0, int(device_info.memory_mb)) * 1024 * 1024
+        self._max_cache_bytes = max(
+            64 * 1024 * 1024,
+            min(1024 * 1024 * 1024, vram_bytes // 20 if vram_bytes > 0 else 128 * 1024 * 1024),
+        )
+        self._max_cache_entries = 16
 
         exts = str(getattr(dev, "extensions", "") or "")
         if "cl_khr_fp64" not in exts or "cl_khr_int64_base_atomics" not in exts:
@@ -1698,18 +2128,37 @@ class _OpenCLRuntime:
         array: Any,
         *,
         cache_key: tuple[Any, ...] | None = None,
+        allow_readonly_cache: bool = False,
     ) -> Any:
         cl = self.cl
         mf = cl.mem_flags
-        if cache_key is not None and cache_key in self._geom_cache:
-            buf = self._geom_cache.pop(cache_key)
-            self._geom_cache[cache_key] = buf
-            return buf
+        eff_key = cache_key
+        keep_ref: Any = None
+        if eff_key is None and allow_readonly_cache:
+            flags = getattr(array, "flags", None)
+            if flags is not None and not bool(getattr(flags, "writeable", True)):
+                eff_key = ("ro", id(array), getattr(array, "shape", None), str(getattr(array, "dtype", "")))
+                keep_ref = array
+
+        if eff_key is not None and eff_key in self._geom_cache:
+            entry = self._geom_cache.pop(eff_key)
+            # For read-only identity keys verify exact object identity.
+            if keep_ref is None or entry[2] is keep_ref:
+                self._geom_cache[eff_key] = entry
+                return entry[0]
+            self._geom_cache_bytes = max(0, self._geom_cache_bytes - entry[1])
+
         buf = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=array)
-        if cache_key is not None:
-            self._geom_cache[cache_key] = buf
-            while len(self._geom_cache) > self._max_cache_entries:
-                self._geom_cache.popitem(last=False)
+        nbytes = int(getattr(array, "nbytes", 0) or 0)
+        if eff_key is not None and nbytes <= self._max_cache_bytes:
+            self._geom_cache[eff_key] = (buf, nbytes, keep_ref)
+            self._geom_cache_bytes += nbytes
+            while (
+                len(self._geom_cache) > self._max_cache_entries
+                or self._geom_cache_bytes > self._max_cache_bytes
+            ) and len(self._geom_cache) > 1:
+                _ev_key, ev_entry = self._geom_cache.popitem(last=False)
+                self._geom_cache_bytes = max(0, self._geom_cache_bytes - ev_entry[1])
         return buf
 
 
@@ -1727,19 +2176,34 @@ def _get_opencl_runtime(device_info: GPUDeviceInfo) -> _OpenCLRuntime:
         return rt
 
 
+def _decide_gpu_dispatch(
+    n_pixels: int,
+    policy: ComputePolicy,
+    *,
+    force_gpu: bool | None = None,
+) -> tuple[bool, str | None]:
+    """Return ``(use_gpu, fallback_reason)`` for a kernel invocation."""
+
+    if policy.requested_backend == "cpu":
+        return False, "cpu_requested"
+    if force_gpu is False:
+        return False, "force_cpu"
+    if not policy.uses_gpu:
+        return False, "no_compatible_gpu"
+    if force_gpu is True:
+        return True, None
+    if int(n_pixels) < int(policy.min_pixels):
+        return False, "below_pixel_threshold"
+    return True, None
+
+
 def _should_use_gpu(
     n_pixels: int,
     policy: ComputePolicy,
     *,
     force_gpu: bool | None = None,
 ) -> bool:
-    if not policy.uses_gpu:
-        return False
-    if force_gpu is False:
-        return False
-    if force_gpu is True:
-        return True
-    return int(n_pixels) >= int(policy.min_pixels)
+    return _decide_gpu_dispatch(n_pixels, policy, force_gpu=force_gpu)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1875,8 +2339,9 @@ def gpu_bin_sector_profile(
     q_centers = 0.5 * (edges[:-1] + edges[1:])
 
     policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    if not _should_use_gpu(img.size, policy, force_gpu=force_gpu):
-        return _cpu_bin_sector_profile(
+    use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
+    if not use_gpu:
+        out = _cpu_bin_sector_profile(
             img,
             qx_arr,
             qy_arr,
@@ -1888,9 +2353,21 @@ def gpu_bin_sector_profile(
             usable=usable,
             edges=edges,
         )
+        out["device_name"] = None
+        out["fallback_reason"] = dispatch_reason
+        record_compute_execution(
+            "bin_sector_profile",
+            actual_backend="cpu",
+            requested_backend=policy.requested_backend,
+            device_name=None,
+            fallback_reason=dispatch_reason,
+            n_pixels=int(img.size),
+        )
+        return out
 
     center = float(azimuth_center_deg) % 360.0
     half_w = float(azimuth_half_width_deg)
+    runtime_fallback: str | None = None
 
     if policy.effective_backend == "cupy" and policy.selected_device is not None:
         try:
@@ -1912,6 +2389,13 @@ def gpu_bin_sector_profile(
                 if not has_geom:
                     zeros_i = np.zeros(n_q_int, dtype=np.int64)
                     zeros_f = np.zeros(n_q_int, dtype=np.float64)
+                    record_compute_execution(
+                        "bin_sector_profile",
+                        actual_backend="cupy",
+                        requested_backend=policy.requested_backend,
+                        device_name=policy.selected_device.name,
+                        n_pixels=int(img.size),
+                    )
                     return {
                         "q": q_centers,
                         "geometry_counts": zeros_i,
@@ -1927,6 +2411,8 @@ def gpu_bin_sector_profile(
                             "has_measured": False,
                         },
                         "backend_used": "cupy",
+                        "device_name": policy.selected_device.name,
+                        "fallback_reason": None,
                     }
                 rb = cp.clip(cp.searchsorted(d_edges, d_qr[geom], side="right") - 1, 0, n_q_int - 1)
                 geom_cnt = cp.asnumpy(cp.bincount(rb, minlength=n_q_int)).astype(np.int64)
@@ -1939,6 +2425,13 @@ def gpu_bin_sector_profile(
                 intensity = np.full(n_q_int, np.nan, dtype=np.float64)
                 np.divide(sums, cnt, out=intensity, where=cnt > 0)
                 coverage = np.divide(cnt, geom_cnt, out=np.zeros(n_q_int, dtype=np.float64), where=geom_cnt > 0)
+                record_compute_execution(
+                    "bin_sector_profile",
+                    actual_backend="cupy",
+                    requested_backend=policy.requested_backend,
+                    device_name=policy.selected_device.name,
+                    n_pixels=int(img.size),
+                )
                 return {
                     "q": q_centers,
                     "geometry_counts": geom_cnt,
@@ -1954,9 +2447,11 @@ def gpu_bin_sector_profile(
                         "has_measured": bool(cp.any(meas).item()),
                     },
                     "backend_used": "cupy",
+                    "device_name": policy.selected_device.name,
+                    "fallback_reason": None,
                 }
         except Exception:
-            pass
+            runtime_fallback = "cupy_runtime_error"
 
     if policy.effective_backend == "torch_cuda" and policy.selected_device is not None:
         try:
@@ -1978,6 +2473,13 @@ def gpu_bin_sector_profile(
             if not has_geom:
                 zeros_i = np.zeros(n_q_int, dtype=np.int64)
                 zeros_f = np.zeros(n_q_int, dtype=np.float64)
+                record_compute_execution(
+                    "bin_sector_profile",
+                    actual_backend="torch_cuda",
+                    requested_backend=policy.requested_backend,
+                    device_name=policy.selected_device.name,
+                    n_pixels=int(img.size),
+                )
                 return {
                     "q": q_centers,
                     "geometry_counts": zeros_i,
@@ -1993,6 +2495,8 @@ def gpu_bin_sector_profile(
                         "has_measured": False,
                     },
                     "backend_used": "torch_cuda",
+                    "device_name": policy.selected_device.name,
+                    "fallback_reason": None,
                 }
             rb = torch.clamp(torch.searchsorted(t_edges, t_qr[geom], right=True) - 1, 0, n_q_int - 1)
             geom_cnt = torch.bincount(rb, minlength=n_q_int).cpu().numpy().astype(np.int64)
@@ -2006,6 +2510,13 @@ def gpu_bin_sector_profile(
             intensity = np.full(n_q_int, np.nan, dtype=np.float64)
             np.divide(sums, cnt, out=intensity, where=cnt > 0)
             coverage = np.divide(cnt, geom_cnt, out=np.zeros(n_q_int, dtype=np.float64), where=geom_cnt > 0)
+            record_compute_execution(
+                "bin_sector_profile",
+                actual_backend="torch_cuda",
+                requested_backend=policy.requested_backend,
+                device_name=policy.selected_device.name,
+                n_pixels=int(img.size),
+            )
             return {
                 "q": q_centers,
                 "geometry_counts": geom_cnt,
@@ -2021,9 +2532,11 @@ def gpu_bin_sector_profile(
                     "has_measured": bool(meas.any().item()),
                 },
                 "backend_used": "torch_cuda",
+                "device_name": policy.selected_device.name,
+                "fallback_reason": None,
             }
         except Exception:
-            pass
+            runtime_fallback = "torch_cuda_runtime_error"
 
     if policy.effective_backend == "opencl" and policy.selected_device is not None:
         try:
@@ -2036,8 +2549,8 @@ def gpu_bin_sector_profile(
                 qx_key = None if geometry_fingerprint is None else ("qx", geometry_fingerprint, qx_arr.shape)
                 qy_key = None if geometry_fingerprint is None else ("qy", geometry_fingerprint, qy_arr.shape)
                 b_img = rt.get_or_upload_buffer(img)
-                b_qx = rt.get_or_upload_buffer(qx_arr, cache_key=qx_key)
-                b_qy = rt.get_or_upload_buffer(qy_arr, cache_key=qy_key)
+                b_qx = rt.get_or_upload_buffer(qx_arr, cache_key=qx_key, allow_readonly_cache=True)
+                b_qy = rt.get_or_upload_buffer(qy_arr, cache_key=qy_key, allow_readonly_cache=True)
                 b_u = rt.get_or_upload_buffer(usable_u8)
                 b_edges = rt.get_or_upload_buffer(edges)
                 b_gc = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(n_q_int, dtype=np.uint64))
@@ -2112,6 +2625,13 @@ def gpu_bin_sector_profile(
             coverage = np.divide(
                 cnt, geom_cnt, out=np.zeros(n_q_int, dtype=np.float64), where=geom_cnt > 0
             )
+            record_compute_execution(
+                "bin_sector_profile",
+                actual_backend="opencl",
+                requested_backend=policy.requested_backend,
+                device_name=policy.selected_device.name,
+                n_pixels=n_pixels,
+            )
             return {
                 "q": q_centers,
                 "geometry_counts": geom_cnt,
@@ -2127,11 +2647,13 @@ def gpu_bin_sector_profile(
                     "has_measured": bool(flag_bits & 8),
                 },
                 "backend_used": "opencl",
+                "device_name": policy.selected_device.name,
+                "fallback_reason": None,
             }
         except Exception:
-            pass
+            runtime_fallback = "opencl_runtime_error"
 
-    return _cpu_bin_sector_profile(
+    out = _cpu_bin_sector_profile(
         img,
         qx_arr,
         qy_arr,
@@ -2143,6 +2665,18 @@ def gpu_bin_sector_profile(
         usable=usable,
         edges=edges,
     )
+    reason = runtime_fallback or "no_compatible_gpu"
+    out["device_name"] = None
+    out["fallback_reason"] = reason
+    record_compute_execution(
+        "bin_sector_profile",
+        actual_backend="cpu",
+        requested_backend=policy.requested_backend,
+        device_name=None,
+        fallback_reason=reason,
+        n_pixels=int(img.size),
+    )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2261,8 +2795,9 @@ def gpu_bin_azimuthal_profile(
     )
     n_b = int(n_bins)
     policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    if not _should_use_gpu(img.size, policy, force_gpu=force_gpu):
-        return _cpu_bin_azimuthal_profile(
+    use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
+    if not use_gpu:
+        out = _cpu_bin_azimuthal_profile(
             img,
             qx_arr,
             qy_arr,
@@ -2275,7 +2810,19 @@ def gpu_bin_azimuthal_profile(
             exclude_zero_q=bool(exclude_zero_q),
             require_finite_val_for_cand=bool(require_finite_val_for_cand),
         )
+        out["device_name"] = None
+        out["fallback_reason"] = dispatch_reason
+        record_compute_execution(
+            "bin_azimuthal_profile",
+            actual_backend="cpu",
+            requested_backend=policy.requested_backend,
+            device_name=None,
+            fallback_reason=dispatch_reason,
+            n_pixels=int(img.size),
+        )
+        return out
 
+    runtime_fallback: str | None = None
     if policy.effective_backend == "opencl" and policy.selected_device is not None:
         try:
             rt = _get_opencl_runtime(policy.selected_device)
@@ -2295,8 +2842,8 @@ def gpu_bin_azimuthal_profile(
                     qx_key = None if geometry_fingerprint is None else ("qx", geometry_fingerprint, qx_arr.shape)
                     qy_key = None if geometry_fingerprint is None else ("qy", geometry_fingerprint, qy_arr.shape)
                     b_img = rt.get_or_upload_buffer(img)
-                    b_qx = rt.get_or_upload_buffer(qx_arr, cache_key=qx_key)
-                    b_qy = rt.get_or_upload_buffer(qy_arr, cache_key=qy_key)
+                    b_qx = rt.get_or_upload_buffer(qx_arr, cache_key=qx_key, allow_readonly_cache=True)
+                    b_qy = rt.get_or_upload_buffer(qy_arr, cache_key=qy_key, allow_readonly_cache=True)
                     b_u = rt.get_or_upload_buffer(usable_u8)
                     b_edges = rt.get_or_upload_buffer(edges)
                     b_cc = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(n_b, dtype=np.uint64))
@@ -2358,6 +2905,13 @@ def gpu_bin_azimuthal_profile(
                 coverage = np.divide(
                     counts, cand_counts, out=np.zeros(n_b, dtype=np.float64), where=cand_counts > 0
                 )
+                record_compute_execution(
+                    "bin_azimuthal_profile",
+                    actual_backend="opencl",
+                    requested_backend=policy.requested_backend,
+                    device_name=policy.selected_device.name,
+                    n_pixels=n_pixels,
+                )
                 return {
                     "centers": centers,
                     "candidate_counts": cand_counts,
@@ -2371,9 +2925,12 @@ def gpu_bin_azimuthal_profile(
                     "masked_in_window": bool(int(out_f[0]) & 2),
                     "nonfinite_in_window": bool(int(out_f[0]) & 4),
                     "backend_used": "opencl",
+                    "device_name": policy.selected_device.name,
+                    "fallback_reason": None,
                 }
+            runtime_fallback = "opencl_local_mem_exceeded"
         except Exception:
-            pass
+            runtime_fallback = "opencl_runtime_error"
 
     if policy.effective_backend in {"cupy", "torch_cuda"} and policy.selected_device is not None:
         try:
@@ -2466,6 +3023,13 @@ def gpu_bin_azimuthal_profile(
             coverage = np.divide(
                 counts, cand_counts, out=np.zeros(n_b, dtype=np.float64), where=cand_counts > 0
             )
+            record_compute_execution(
+                "bin_azimuthal_profile",
+                actual_backend=policy.effective_backend,
+                requested_backend=policy.requested_backend,
+                device_name=policy.selected_device.name,
+                n_pixels=int(img.size),
+            )
             return {
                 "centers": centers,
                 "candidate_counts": cand_counts,
@@ -2479,11 +3043,13 @@ def gpu_bin_azimuthal_profile(
                 "masked_in_window": masked_win,
                 "nonfinite_in_window": nonfin_win,
                 "backend_used": policy.effective_backend,
+                "device_name": policy.selected_device.name,
+                "fallback_reason": None,
             }
         except Exception:
-            pass
+            runtime_fallback = f"{policy.effective_backend}_runtime_error"
 
-    return _cpu_bin_azimuthal_profile(
+    out = _cpu_bin_azimuthal_profile(
         img,
         qx_arr,
         qy_arr,
@@ -2496,6 +3062,18 @@ def gpu_bin_azimuthal_profile(
         exclude_zero_q=bool(exclude_zero_q),
         require_finite_val_for_cand=bool(require_finite_val_for_cand),
     )
+    reason = runtime_fallback or "no_compatible_gpu"
+    out["device_name"] = None
+    out["fallback_reason"] = reason
+    record_compute_execution(
+        "bin_azimuthal_profile",
+        actual_backend="cpu",
+        requested_backend=policy.requested_backend,
+        device_name=None,
+        fallback_reason=reason,
+        n_pixels=int(img.size),
+    )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2593,11 +3171,24 @@ def gpu_polar_bin_2d(
     total = nq * na
 
     policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    if not _should_use_gpu(val_arr.size, policy, force_gpu=force_gpu):
-        return _cpu_polar_bin_2d(
+    use_gpu, dispatch_reason = _decide_gpu_dispatch(val_arr.size, policy, force_gpu=force_gpu)
+    if not use_gpu:
+        out = _cpu_polar_bin_2d(
             val_arr, q_arr, ang_arr, valid_arr, q_min=float(q_min), q_max=float(q_max), n_q=nq, n_angle=na
         )
+        out["device_name"] = None
+        out["fallback_reason"] = dispatch_reason
+        record_compute_execution(
+            "polar_bin_2d",
+            actual_backend="cpu",
+            requested_backend=policy.requested_backend,
+            device_name=None,
+            fallback_reason=dispatch_reason,
+            n_pixels=int(val_arr.size),
+        )
+        return out
 
+    runtime_fallback: str | None = None
     if policy.effective_backend == "cupy" and policy.selected_device is not None:
         try:
             import cupy as cp  # type: ignore[import-not-found]
@@ -2619,6 +3210,13 @@ def gpu_polar_bin_2d(
                 sums = cp.asnumpy(cp.bincount(qs * na + as_, weights=dv[sel], minlength=total)).astype(np.float64).reshape(nq, na)
             profile = np.divide(sums, counts, out=np.full((nq, na), np.nan, dtype=np.float64), where=counts > 0)
             coverage = np.divide(counts, cand_counts, out=np.zeros_like(profile), where=cand_counts > 0)
+            record_compute_execution(
+                "polar_bin_2d",
+                actual_backend="cupy",
+                requested_backend=policy.requested_backend,
+                device_name=policy.selected_device.name,
+                n_pixels=int(val_arr.size),
+            )
             return {
                 "candidate_counts": cand_counts,
                 "counts": counts,
@@ -2626,9 +3224,11 @@ def gpu_polar_bin_2d(
                 "profile": profile,
                 "coverage": coverage,
                 "backend_used": "cupy",
+                "device_name": policy.selected_device.name,
+                "fallback_reason": None,
             }
         except Exception:
-            pass
+            runtime_fallback = "cupy_runtime_error"
 
     if policy.effective_backend == "torch_cuda" and policy.selected_device is not None:
         try:
@@ -2651,6 +3251,13 @@ def gpu_polar_bin_2d(
             sums = torch.bincount(qs * na + as_, weights=tv[sel], minlength=total).cpu().numpy().astype(np.float64).reshape(nq, na)
             profile = np.divide(sums, counts, out=np.full((nq, na), np.nan, dtype=np.float64), where=counts > 0)
             coverage = np.divide(counts, cand_counts, out=np.zeros_like(profile), where=cand_counts > 0)
+            record_compute_execution(
+                "polar_bin_2d",
+                actual_backend="torch_cuda",
+                requested_backend=policy.requested_backend,
+                device_name=policy.selected_device.name,
+                n_pixels=int(val_arr.size),
+            )
             return {
                 "candidate_counts": cand_counts,
                 "counts": counts,
@@ -2658,9 +3265,11 @@ def gpu_polar_bin_2d(
                 "profile": profile,
                 "coverage": coverage,
                 "backend_used": "torch_cuda",
+                "device_name": policy.selected_device.name,
+                "fallback_reason": None,
             }
         except Exception:
-            pass
+            runtime_fallback = "torch_cuda_runtime_error"
 
     if policy.effective_backend == "opencl" and policy.selected_device is not None:
         try:
@@ -2673,8 +3282,8 @@ def gpu_polar_bin_2d(
                 q_key = None if geometry_fingerprint is None else ("q", geometry_fingerprint, q_arr.shape)
                 a_key = None if geometry_fingerprint is None else ("ang", geometry_fingerprint, ang_arr.shape)
                 b_val = rt.get_or_upload_buffer(val_arr)
-                b_q = rt.get_or_upload_buffer(q_arr, cache_key=q_key)
-                b_ang = rt.get_or_upload_buffer(ang_arr, cache_key=a_key)
+                b_q = rt.get_or_upload_buffer(q_arr, cache_key=q_key, allow_readonly_cache=True)
+                b_ang = rt.get_or_upload_buffer(ang_arr, cache_key=a_key, allow_readonly_cache=True)
                 b_v = rt.get_or_upload_buffer(valid_u8)
                 b_cc = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(total, dtype=np.uint64))
                 b_cnt = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(total, dtype=np.uint64))
@@ -2711,6 +3320,13 @@ def gpu_polar_bin_2d(
             sums = out_s.reshape(nq, na)
             profile = np.divide(sums, counts, out=np.full((nq, na), np.nan, dtype=np.float64), where=counts > 0)
             coverage = np.divide(counts, cand_counts, out=np.zeros_like(profile), where=cand_counts > 0)
+            record_compute_execution(
+                "polar_bin_2d",
+                actual_backend="opencl",
+                requested_backend=policy.requested_backend,
+                device_name=policy.selected_device.name,
+                n_pixels=n_pixels,
+            )
             return {
                 "candidate_counts": cand_counts,
                 "counts": counts,
@@ -2718,13 +3334,27 @@ def gpu_polar_bin_2d(
                 "profile": profile,
                 "coverage": coverage,
                 "backend_used": "opencl",
+                "device_name": policy.selected_device.name,
+                "fallback_reason": None,
             }
         except Exception:
-            pass
+            runtime_fallback = "opencl_runtime_error"
 
-    return _cpu_polar_bin_2d(
+    out = _cpu_polar_bin_2d(
         val_arr, q_arr, ang_arr, valid_arr, q_min=float(q_min), q_max=float(q_max), n_q=nq, n_angle=na
     )
+    reason = runtime_fallback or "no_compatible_gpu"
+    out["device_name"] = None
+    out["fallback_reason"] = reason
+    record_compute_execution(
+        "polar_bin_2d",
+        actual_backend="cpu",
+        requested_backend=policy.requested_backend,
+        device_name=None,
+        fallback_reason=reason,
+        n_pixels=int(val_arr.size),
+    )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2795,19 +3425,43 @@ def gpu_bin_multi_sector_profiles(
     half_width_tol = 0.5 * float(sector_width_deg) + 1e-12
 
     if qv.size == 0 or n_q <= 0 or n_s <= 0:
+        req = _current_requested_backend(backend)
+        record_compute_execution(
+            "bin_multi_sector_profiles",
+            actual_backend="cpu",
+            requested_backend=req,
+            device_name=None,
+            fallback_reason="empty_input",
+            n_pixels=0,
+        )
         return {
             "geometry_counts": np.zeros((max(n_s, 0), max(n_q, 0)), dtype=np.int64),
             "raw_counts": np.zeros((max(n_s, 0), max(n_q, 0)), dtype=np.int64),
             "raw_sums": np.zeros((max(n_s, 0), max(n_q, 0)), dtype=np.float64),
             "backend_used": "cpu",
+            "device_name": None,
+            "fallback_reason": "empty_input",
         }
 
     policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
     # Effective work scales with n_window * n_sectors; allow offload once total ops >= min_pixels.
     effective_work = int(qv.size) * max(1, n_s // 4)
-    if not _should_use_gpu(effective_work, policy, force_gpu=force_gpu):
-        return _cpu_bin_multi_sector_profiles(qv, av, iv, fv, edges, centres, half_width_tol)
+    use_gpu, dispatch_reason = _decide_gpu_dispatch(effective_work, policy, force_gpu=force_gpu)
+    if not use_gpu:
+        out = _cpu_bin_multi_sector_profiles(qv, av, iv, fv, edges, centres, half_width_tol)
+        out["device_name"] = None
+        out["fallback_reason"] = dispatch_reason
+        record_compute_execution(
+            "bin_multi_sector_profiles",
+            actual_backend="cpu",
+            requested_backend=policy.requested_backend,
+            device_name=None,
+            fallback_reason=dispatch_reason,
+            n_pixels=int(qv.size),
+        )
+        return out
 
+    runtime_fallback: str | None = None
     if policy.effective_backend == "opencl" and policy.selected_device is not None:
         try:
             rt = _get_opencl_runtime(policy.selected_device)
@@ -2816,8 +3470,13 @@ def gpu_bin_multi_sector_profiles(
             total = n_s * n_q
             valid_u8 = np.ascontiguousarray(fv, dtype=np.uint8)
             with rt.lock:
-                # Deterministic zero-atomic 2-pass chunk+reduce: keep scratch <= ~32 MB.
-                max_chunks_mem = max(1, (32 * 1024 * 1024) // max(total * 24, 1))
+                # Deterministic zero-atomic 2-pass chunk+reduce: scale scratch budget from device VRAM.
+                vram_bytes = max(0, int(policy.selected_device.memory_mb)) * 1024 * 1024
+                scratch_budget = min(
+                    64 * 1024 * 1024,
+                    max(8 * 1024 * 1024, vram_bytes // 128 if vram_bytes > 0 else 32 * 1024 * 1024),
+                )
+                max_chunks_mem = max(1, scratch_budget // max(total * 24, 1))
                 n_chunks = max(1, min(64, max_chunks_mem, max(1, int(qv.size) // 256)))
                 part_total = total * n_chunks
                 b_q = rt.get_or_upload_buffer(qv)
@@ -2875,16 +3534,37 @@ def gpu_bin_multi_sector_profiles(
                 cl.enqueue_copy(rt.queue, out_rs, b_rs)
                 rt.queue.finish()
 
+            record_compute_execution(
+                "bin_multi_sector_profiles",
+                actual_backend="opencl",
+                requested_backend=policy.requested_backend,
+                device_name=policy.selected_device.name,
+                n_pixels=int(qv.size),
+            )
             return {
                 "geometry_counts": out_gc.astype(np.int64).reshape(n_s, n_q),
                 "raw_counts": out_rc.astype(np.int64).reshape(n_s, n_q),
                 "raw_sums": out_rs.reshape(n_s, n_q),
                 "backend_used": "opencl",
+                "device_name": policy.selected_device.name,
+                "fallback_reason": None,
             }
         except Exception:
-            pass
+            runtime_fallback = "opencl_runtime_error"
 
-    return _cpu_bin_multi_sector_profiles(qv, av, iv, fv, edges, centres, half_width_tol)
+    out = _cpu_bin_multi_sector_profiles(qv, av, iv, fv, edges, centres, half_width_tol)
+    reason = runtime_fallback or "no_compatible_gpu"
+    out["device_name"] = None
+    out["fallback_reason"] = reason
+    record_compute_execution(
+        "bin_multi_sector_profiles",
+        actual_backend="cpu",
+        requested_backend=policy.requested_backend,
+        device_name=None,
+        fallback_reason=reason,
+        n_pixels=int(qv.size),
+    )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2918,7 +3598,23 @@ def gpu_azimuthal_harmonics(
         else np.ascontiguousarray(np.broadcast_to(np.asarray(valid_mask, dtype=bool), img.shape))
     )
 
-    def _package(count: int, moments: np.ndarray, used_backend: str) -> dict[str, Any]:
+    def _package(
+        count: int,
+        moments: np.ndarray,
+        used_backend: str,
+        *,
+        device_name: str | None = None,
+        fallback_reason: str | None = None,
+    ) -> dict[str, Any]:
+        eff_dev = device_name if used_backend in _GPU_BACKENDS else None
+        record_compute_execution(
+            "azimuthal_harmonics",
+            actual_backend=used_backend,
+            requested_backend=policy.requested_backend,
+            device_name=eff_dev,
+            fallback_reason=fallback_reason,
+            n_pixels=int(img.size),
+        )
         if count <= 0:
             return {
                 "n_pixels": 0,
@@ -2934,6 +3630,8 @@ def gpu_azimuthal_harmonics(
                 "A6": None,
                 "phi2_deg": None,
                 "backend_used": used_backend,
+                "device_name": eff_dev,
+                "fallback_reason": fallback_reason,
             }
         a0 = float(moments[0] / count)
         a2 = float(2.0 * moments[1] / count)
@@ -2961,10 +3659,14 @@ def gpu_azimuthal_harmonics(
             "A6": float(amp6 / denom) if math.isfinite(denom) else None,
             "phi2_deg": float(phi2),
             "backend_used": used_backend,
+            "device_name": eff_dev,
+            "fallback_reason": fallback_reason,
         }
 
     policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    if _should_use_gpu(img.size, policy, force_gpu=force_gpu):
+    use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
+    runtime_fallback: str | None = None
+    if use_gpu:
         if policy.effective_backend == "opencl" and policy.selected_device is not None:
             try:
                 rt = _get_opencl_runtime(policy.selected_device)
@@ -2976,8 +3678,8 @@ def gpu_azimuthal_harmonics(
                     qx_key = None if geometry_fingerprint is None else ("qx", geometry_fingerprint, qx_arr.shape)
                     qy_key = None if geometry_fingerprint is None else ("qy", geometry_fingerprint, qy_arr.shape)
                     b_img = rt.get_or_upload_buffer(img)
-                    b_qx = rt.get_or_upload_buffer(qx_arr, cache_key=qx_key)
-                    b_qy = rt.get_or_upload_buffer(qy_arr, cache_key=qy_key)
+                    b_qx = rt.get_or_upload_buffer(qx_arr, cache_key=qx_key, allow_readonly_cache=True)
+                    b_qy = rt.get_or_upload_buffer(qy_arr, cache_key=qy_key, allow_readonly_cache=True)
                     b_u = rt.get_or_upload_buffer(usable_u8)
                     b_cnt = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(1, dtype=np.uint64))
                     b_mom = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(7, dtype=np.float64))
@@ -3002,9 +3704,9 @@ def gpu_azimuthal_harmonics(
                     cl.enqueue_copy(rt.queue, out_c, b_cnt)
                     cl.enqueue_copy(rt.queue, out_m, b_mom)
                     rt.queue.finish()
-                return _package(int(out_c[0]), out_m, "opencl")
+                return _package(int(out_c[0]), out_m, "opencl", device_name=policy.selected_device.name)
             except Exception:
-                pass
+                runtime_fallback = "opencl_runtime_error"
         elif policy.effective_backend == "cupy" and policy.selected_device is not None:
             try:
                 import cupy as cp  # type: ignore[import-not-found]
@@ -3018,7 +3720,7 @@ def gpu_azimuthal_harmonics(
                     sel = d_u & cp.isfinite(d_img) & cp.isfinite(d_q) & (d_q > 0.0) & (d_q >= q_min) & (d_q <= q_max)
                     cnt = int(cp.count_nonzero(sel).item())
                     if cnt == 0:
-                        return _package(0, np.zeros(7, dtype=np.float64), "cupy")
+                        return _package(0, np.zeros(7, dtype=np.float64), "cupy", device_name=policy.selected_device.name)
                     vals = d_img[sel]
                     phi = cp.arctan2(d_qy[sel], d_qx[sel])
                     moments = np.array(
@@ -3033,9 +3735,9 @@ def gpu_azimuthal_harmonics(
                         ],
                         dtype=np.float64,
                     )
-                return _package(cnt, moments, "cupy")
+                return _package(cnt, moments, "cupy", device_name=policy.selected_device.name)
             except Exception:
-                pass
+                runtime_fallback = "cupy_runtime_error"
         elif policy.effective_backend == "torch_cuda" and policy.selected_device is not None:
             try:
                 import torch  # type: ignore[import-not-found]
@@ -3049,7 +3751,7 @@ def gpu_azimuthal_harmonics(
                 sel = t_u & torch.isfinite(t_img) & torch.isfinite(t_q) & (t_q > 0.0) & (t_q >= q_min) & (t_q <= q_max)
                 cnt = int(sel.sum().item())
                 if cnt == 0:
-                    return _package(0, np.zeros(7, dtype=np.float64), "torch_cuda")
+                    return _package(0, np.zeros(7, dtype=np.float64), "torch_cuda", device_name=policy.selected_device.name)
                 vals = t_img[sel]
                 phi = torch.atan2(t_qy[sel], t_qx[sel])
                 moments = np.array(
@@ -3064,15 +3766,16 @@ def gpu_azimuthal_harmonics(
                     ],
                     dtype=np.float64,
                 )
-                return _package(cnt, moments, "torch_cuda")
+                return _package(cnt, moments, "torch_cuda", device_name=policy.selected_device.name)
             except Exception:
-                pass
+                runtime_fallback = "torch_cuda_runtime_error"
 
+    cpu_reason = runtime_fallback if use_gpu else dispatch_reason
     q_r = np.hypot(qx_arr, qy_arr)
     sel = usable & np.isfinite(img) & np.isfinite(q_r) & (q_r > 0.0) & (q_r >= q_min) & (q_r <= q_max)
     cnt = int(np.count_nonzero(sel))
     if cnt == 0:
-        return _package(0, np.zeros(7, dtype=np.float64), "cpu")
+        return _package(0, np.zeros(7, dtype=np.float64), "cpu", fallback_reason=cpu_reason)
     vals = img[sel]
     phi = np.arctan2(qy_arr[sel], qx_arr[sel])
     moments = np.array(
@@ -3087,7 +3790,7 @@ def gpu_azimuthal_harmonics(
         ],
         dtype=np.float64,
     )
-    return _package(cnt, moments, "cpu")
+    return _package(cnt, moments, "cpu", fallback_reason=cpu_reason)
 
 
 # ---------------------------------------------------------------------------
@@ -3138,15 +3841,37 @@ def pyfai_integrate1d(
 ) -> Any:
     """Run ``ai.integrate1d`` on discrete OpenCL GPU when available, else Cython CPU."""
 
+    req_backend = _current_requested_backend(backend)
+    n_pixels = int(getattr(data, "size", 0) or 0)
     method, info = resolve_pyfai_method(dim=1, split=split, algo=algo, backend=backend, device=device)
+    fallback_reason: str | None = None
     if info["impl"] == "opencl":
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                return ai.integrate1d(data, int(npt), method=method, **kwargs)
+                res = ai.integrate1d(data, int(npt), method=method, **kwargs)
+            record_compute_execution(
+                "pyfai_integrate1d",
+                actual_backend="opencl",
+                requested_backend=req_backend,
+                device_name=info.get("device_name"),
+                n_pixels=n_pixels,
+            )
+            return res
         except Exception:
-            pass
-    return ai.integrate1d(data, int(npt), method=(str(split), str(algo), "cython"), **kwargs)
+            fallback_reason = "pyfai_opencl_runtime_error"
+    else:
+        fallback_reason = "cpu_requested" if req_backend == "cpu" else "pyfai_opencl_unavailable"
+    res = ai.integrate1d(data, int(npt), method=(str(split), str(algo), "cython"), **kwargs)
+    record_compute_execution(
+        "pyfai_integrate1d",
+        actual_backend="cpu",
+        requested_backend=req_backend,
+        device_name=None,
+        fallback_reason=fallback_reason,
+        n_pixels=n_pixels,
+    )
+    return res
 
 
 def pyfai_integrate2d(
@@ -3163,17 +3888,39 @@ def pyfai_integrate2d(
 ) -> Any:
     """Run ``ai.integrate2d`` on discrete OpenCL GPU when available, else Cython CPU."""
 
+    req_backend = _current_requested_backend(backend)
+    n_pixels = int(getattr(data, "size", 0) or 0)
     method, info = resolve_pyfai_method(dim=2, split=split, algo=algo, backend=backend, device=device)
+    fallback_reason: str | None = None
     if info["impl"] == "opencl":
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                return ai.integrate2d(data, int(npt_rad), int(npt_azim), method=method, **kwargs)
+                res = ai.integrate2d(data, int(npt_rad), int(npt_azim), method=method, **kwargs)
+            record_compute_execution(
+                "pyfai_integrate2d",
+                actual_backend="opencl",
+                requested_backend=req_backend,
+                device_name=info.get("device_name"),
+                n_pixels=n_pixels,
+            )
+            return res
         except Exception:
-            pass
-    return ai.integrate2d(
+            fallback_reason = "pyfai_opencl_runtime_error"
+    else:
+        fallback_reason = "cpu_requested" if req_backend == "cpu" else "pyfai_opencl_unavailable"
+    res = ai.integrate2d(
         data, int(npt_rad), int(npt_azim), method=(str(split), str(algo), "cython"), **kwargs
     )
+    record_compute_execution(
+        "pyfai_integrate2d",
+        actual_backend="cpu",
+        requested_backend=req_backend,
+        device_name=None,
+        fallback_reason=fallback_reason,
+        n_pixels=n_pixels,
+    )
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -3404,6 +4151,7 @@ def run_compute_benchmark(
 
 __all__ = [
     "ComputeCapabilities",
+    "ComputeExecutionTracker",
     "ComputePolicy",
     "DEFAULT_GPU_MIN_PIXELS",
     "ENV_COMPUTE_BACKEND",
@@ -3425,6 +4173,7 @@ __all__ = [
     "pyfai_integrate1d",
     "pyfai_integrate2d",
     "rank_gpu_devices",
+    "record_compute_execution",
     "reset_compute_cache",
     "resolve_compute_policy",
     "resolve_pyfai_method",
@@ -3432,6 +4181,7 @@ __all__ = [
     "run_compute_benchmark",
     "score_gpu_device",
     "select_gpu_device",
+    "track_compute_execution",
     "use_compute_policy",
     "worker_process_initializer",
 ]

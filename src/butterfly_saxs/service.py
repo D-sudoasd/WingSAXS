@@ -2689,6 +2689,7 @@ class ButterflyAnalysisService:
                 result_sink=None if stream_writer is None else stream_writer.write,
                 retain_results=stream_writer is None,
                 restore_frame=None if stream_writer is None else stream_writer.can_restore,
+                max_workers=payload_mapping.get("max_workers", 1),
             )
             if stream_writer is not None:
                 outputs = {
@@ -2858,6 +2859,7 @@ class ButterflyAnalysisService:
             "total_count": int(getattr(run, "total_count", len(run.frame_results))),
             "outputs": outputs,
             "checkpoint": str(run.checkpoint) if run.checkpoint is not None else None,
+            "compute_runtime": _json_safe(getattr(run, "compute_runtime", None)),
             "flags": list(SERVICE_FLAGS),
         }
 

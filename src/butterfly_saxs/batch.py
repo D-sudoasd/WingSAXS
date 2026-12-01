@@ -1901,6 +1901,7 @@ class BatchRunResult:
     selection: Mapping[str, Any] = field(default_factory=dict)
     resolved_config: Any = None
     producer_identity: Any = None
+    compute_runtime: dict[str, Any] | None = None
 
     # Sequence behaviour makes this object drop-in compatible with the early
     # prototype API, which returned ``list[FrameFitResult]``.
@@ -2312,27 +2313,31 @@ def _parallel_analyze_worker(
     analyze_frame: Callable[..., Any],
     frame: FrameRef,
     config: Any,
-) -> tuple[bool, Any, str | None, str | None, float]:
+) -> tuple[bool, Any, str | None, str | None, float, dict[str, Any]]:
     """Top-level Windows spawn-safe worker for mode='independent' parallel batches."""
 
+    from .compute import track_compute_execution
+
     started = __import__("time").perf_counter()
-    try:
-        result = _call_analyzer(
-            analyze_frame,
-            frame,
-            None,
-            warm_start=False,
-            config=config,
-        )
-        return True, result, None, None, __import__("time").perf_counter() - started
-    except Exception as exc:  # noqa: BLE001 - isolate worker failure per frame
-        return (
-            False,
-            None,
-            f"{type(exc).__name__}: {exc}",
-            traceback_module.format_exc(),
-            __import__("time").perf_counter() - started,
-        )
+    with track_compute_execution(workers_used=1) as worker_tracker:
+        try:
+            result = _call_analyzer(
+                analyze_frame,
+                frame,
+                None,
+                warm_start=False,
+                config=config,
+            )
+            ok_flag = True
+            err_msg: str | None = None
+            tb_text: str | None = None
+        except Exception as exc:  # noqa: BLE001 - isolate worker failure per frame
+            ok_flag = False
+            result = None
+            err_msg = f"{type(exc).__name__}: {exc}"
+            tb_text = traceback_module.format_exc()
+    elapsed_s = __import__("time").perf_counter() - started
+    return ok_flag, result, err_msg, tb_text, elapsed_s, worker_tracker.summary(workers_used=1)
 
 
 @_checkpoint_locked
@@ -2395,13 +2400,33 @@ def run_batch(
     if mode not in {"independent", "warm_start"}:
         raise ValueError("mode must be 'independent' or 'warm_start'")
     from .compute import (
-        ENV_COMPUTE_BACKEND,
-        ENV_GPU_DEVICE,
+        ComputeExecutionTracker,
+        _current_requested_backend,
+        detect_compute_capabilities,
+        resolve_compute_policy,
         resolve_workers,
+        track_compute_execution,
         worker_process_initializer,
     )
 
-    effective_workers = resolve_workers(max_workers, allow_zero_auto=True)
+    requested_compute = _current_requested_backend()
+    auto_workers_requested = (
+        max_workers is None
+        or max_workers == 0
+        or (isinstance(max_workers, str) and max_workers.strip().lower() in {"", "auto", "0"})
+    )
+    gpu_mem_mb: int | None = None
+    if auto_workers_requested and requested_compute != "cpu":
+        policy_for_workers = resolve_compute_policy()
+        if policy_for_workers.uses_gpu and policy_for_workers.selected_device is not None:
+            gpu_mem_mb = policy_for_workers.selected_device.memory_mb
+    effective_workers = resolve_workers(
+        max_workers, allow_zero_auto=True, gpu_memory_mb=gpu_mem_mb
+    )
+    batch_tracker = ComputeExecutionTracker(
+        requested_backend=requested_compute,
+        workers_used=1,
+    )
     dedup_enabled = bool(deduplicate_identical_frames)
     if checkpoint is not None and checkpoint_path is not None and Path(checkpoint) != Path(checkpoint_path):
         raise ValueError("checkpoint and checkpoint_path refer to different files")
@@ -2536,6 +2561,7 @@ def run_batch(
         )
         run.cancelled = True
         run.elapsed_s = __import__("time").perf_counter() - started_batch
+        run.compute_runtime = batch_tracker.summary(workers_used=1)
         if result_sink is not None:
             for item in cancelled_items:
                 result_sink(item)
@@ -2758,6 +2784,7 @@ def run_batch(
         )
 
     use_parallel = effective_workers > 1 and mode == "independent" and len(refs) > 1
+    actual_workers_used = 1
 
     if use_parallel:
         from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
@@ -2800,188 +2827,229 @@ def run_batch(
                         first_index_for_hash[ph] = idx
 
         work_queue = [idx for idx in pending_indices if idx not in canonical_for_index]
-        use_process_pool = _can_pickle_for_process_pool(analyze_frame, config)
-        executor_cls = ProcessPoolExecutor if use_process_pool else ThreadPoolExecutor
-        pool_workers = max(1, min(effective_workers, max(1, len(work_queue))))
-        max_in_flight = max(pool_workers * 4, 8)
         completed_outcomes: dict[int, tuple[FrameFitResult, Any]] = {}
         next_emit_idx = 0
-        queue_pos = 0
 
-        executor_kwargs: dict[str, Any] = {"max_workers": pool_workers}
-        if use_process_pool:
-            executor_kwargs["initializer"] = worker_process_initializer
-            executor_kwargs["initargs"] = (
-                os.environ.get(ENV_COMPUTE_BACKEND),
-                os.environ.get(ENV_GPU_DEVICE),
-            )
-
-        with executor_cls(**executor_kwargs) as executor:
-            in_flight: dict[Any, int] = {}
-
-            def fill_window() -> None:
-                nonlocal queue_pos
-                while (
-                    queue_pos < len(work_queue)
-                    and len(in_flight) < max_in_flight
-                    and not cancelled()
-                ):
-                    idx = work_queue[queue_pos]
-                    queue_pos += 1
-                    fut = executor.submit(_parallel_analyze_worker, analyze_frame, refs[idx], config)
-                    in_flight[fut] = idx
-
-            def drain_ready() -> bool:
-                """Emit all contiguous ready frames in exact deterministic order."""
-                nonlocal next_emit_idx
-                while next_emit_idx < len(refs):
-                    if cancelled():
-                        return False
-                    if next_emit_idx in resumed_items:
-                        emit_progress(len(run.frame_results), None)
-                        item = resumed_items[next_emit_idx]
-                        run.frame_results.append(item)
-                        publish(item)
-                        run.processed_count = len(run.frame_results)
-                        emit_progress(len(run.frame_results) - 1, item)
-                        next_emit_idx += 1
-                        continue
-                    if next_emit_idx in canonical_for_index:
-                        frame = refs[next_emit_idx]
-                        ph = pixel_hashes.get(next_emit_idx)
-                        emit_progress(len(run.frame_results), None)
-                        started_dup = __import__("time").perf_counter()
-                        dup_item = (
-                            make_duplicate_item(frame, ph, started_t=started_dup)
-                            if ph is not None
-                            else None
+        def drain_ready() -> bool:
+            """Emit all contiguous ready frames in exact deterministic order."""
+            nonlocal next_emit_idx
+            while next_emit_idx < len(refs):
+                if cancelled():
+                    return False
+                if next_emit_idx in resumed_items:
+                    emit_progress(len(run.frame_results), None)
+                    item = resumed_items[next_emit_idx]
+                    run.frame_results.append(item)
+                    publish(item)
+                    run.processed_count = len(run.frame_results)
+                    emit_progress(len(run.frame_results) - 1, item)
+                    next_emit_idx += 1
+                    continue
+                if next_emit_idx in canonical_for_index:
+                    frame = refs[next_emit_idx]
+                    ph = pixel_hashes.get(next_emit_idx)
+                    emit_progress(len(run.frame_results), None)
+                    started_dup = __import__("time").perf_counter()
+                    dup_item = (
+                        make_duplicate_item(frame, ph, started_t=started_dup)
+                        if ph is not None
+                        else None
+                    )
+                    if dup_item is None:
+                        # Canonical frame failed or was evicted from streaming cache:
+                        # run this frame directly so no frame is ever skipped/fabricated.
+                        ok_flag, raw_res, err_msg, tb_text, elapsed_s, worker_telemetry = (
+                            _parallel_analyze_worker(analyze_frame, frame, config)
                         )
-                        if dup_item is None:
-                            # Canonical frame failed or was evicted from streaming cache:
-                            # run this frame directly so no frame is ever skipped/fabricated.
-                            ok_flag, raw_res, err_msg, tb_text, elapsed_s = _parallel_analyze_worker(
-                                analyze_frame, frame, config
+                        batch_tracker.merge(worker_telemetry, propagate=False)
+                        if not ok_flag:
+                            dup_item = FrameFitResult(
+                                frame=frame,
+                                status="failed",
+                                error=err_msg,
+                                traceback=tb_text,
+                                elapsed_s=elapsed_s,
+                                pixel_sha256=ph,
                             )
-                            if not ok_flag:
-                                dup_item = FrameFitResult(
-                                    frame=frame,
-                                    status="failed",
-                                    error=err_msg,
-                                    traceback=tb_text,
-                                    elapsed_s=elapsed_s,
-                                    pixel_sha256=ph,
-                                )
-                            else:
-                                result_status, quality_reason = _batch_result_status(raw_res)
-                                if ph is not None:
-                                    raw_res = _attach_dedup_metadata(
-                                        raw_res,
-                                        frame,
-                                        is_duplicate_frame=False,
-                                        duplicate_of_frame_id=None,
-                                        pixel_sha256=ph,
-                                    )
-                                dup_item = FrameFitResult(
-                                    frame=frame,
-                                    result=raw_res,
-                                    status=result_status,
-                                    error=quality_reason if result_status == "failed" else None,
-                                    diagnostic=quality_reason if result_status == "warning" else None,
-                                    elapsed_s=elapsed_s,
+                        else:
+                            result_status, quality_reason = _batch_result_status(raw_res)
+                            if ph is not None:
+                                raw_res = _attach_dedup_metadata(
+                                    raw_res,
+                                    frame,
                                     is_duplicate_frame=False,
                                     duplicate_of_frame_id=None,
                                     pixel_sha256=ph,
                                 )
-                                remember_dedup_result(ph, dup_item, raw_res)
-                        run.frame_results.append(dup_item)
-                        publish(dup_item)
-                        run.processed_count = len(run.frame_results)
-                        emit_progress(len(run.frame_results) - 1, dup_item)
-                        if checkpoint_file is not None:
-                            save_checkpoint()
-                        next_emit_idx += 1
-                        continue
-                    if next_emit_idx in completed_outcomes:
-                        emit_progress(len(run.frame_results), None)
-                        item, raw_res = completed_outcomes.pop(next_emit_idx)
-                        if dedup_enabled:
-                            remember_dedup_result(pixel_hashes.get(next_emit_idx), item, raw_res)
-                        run.frame_results.append(item)
-                        publish(item)
-                        run.processed_count = len(run.frame_results)
-                        emit_progress(len(run.frame_results) - 1, item)
-                        if checkpoint_file is not None:
-                            save_checkpoint()
-                        next_emit_idx += 1
-                        continue
-                    break
-                return True
-
-            fill_window()
-            while next_emit_idx < len(refs):
-                if not drain_ready():
-                    run.cancelled = True
-                    for fut in list(in_flight):
-                        fut.cancel()
-                    emit_progress(len(run.frame_results), None)
-                    mark_cancelled_tail(len(run.frame_results))
-                    break
-                if next_emit_idx >= len(refs):
-                    break
-                if not in_flight:
-                    fill_window()
-                    if not in_flight:
-                        if cancelled():
-                            run.cancelled = True
-                            emit_progress(len(run.frame_results), None)
-                            mark_cancelled_tail(len(run.frame_results))
-                        break
-                done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
-                for fut in done:
-                    idx = in_flight.pop(fut)
-                    frame = refs[idx]
-                    ph = pixel_hashes.get(idx) if dedup_enabled else None
-                    try:
-                        ok_flag, raw_res, err_msg, tb_text, elapsed_s = fut.result()
-                    except Exception as exc:  # noqa: BLE001 - isolate pool crash per frame
-                        ok_flag = False
-                        raw_res = None
-                        err_msg = f"{type(exc).__name__}: {exc}"
-                        tb_text = traceback_module.format_exc()
-                        elapsed_s = 0.0
-                    if not ok_flag:
-                        item = FrameFitResult(
-                            frame=frame,
-                            status="failed",
-                            error=err_msg,
-                            traceback=tb_text,
-                            elapsed_s=elapsed_s,
-                            pixel_sha256=ph,
-                        )
-                        completed_outcomes[idx] = (item, None)
-                    else:
-                        result_status, quality_reason = _batch_result_status(raw_res)
-                        if dedup_enabled and ph is not None:
-                            raw_res = _attach_dedup_metadata(
-                                raw_res,
-                                frame,
+                            dup_item = FrameFitResult(
+                                frame=frame,
+                                result=raw_res,
+                                status=result_status,
+                                error=quality_reason if result_status == "failed" else None,
+                                diagnostic=quality_reason if result_status == "warning" else None,
+                                elapsed_s=elapsed_s,
                                 is_duplicate_frame=False,
                                 duplicate_of_frame_id=None,
                                 pixel_sha256=ph,
                             )
-                        item = FrameFitResult(
-                            frame=frame,
-                            result=raw_res,
-                            status=result_status,
-                            error=quality_reason if result_status == "failed" else None,
-                            diagnostic=quality_reason if result_status == "warning" else None,
-                            elapsed_s=elapsed_s,
-                            is_duplicate_frame=False,
-                            duplicate_of_frame_id=None,
-                            pixel_sha256=ph,
-                        )
-                        completed_outcomes[idx] = (item, raw_res)
+                            remember_dedup_result(ph, dup_item, raw_res)
+                    run.frame_results.append(dup_item)
+                    publish(dup_item)
+                    run.processed_count = len(run.frame_results)
+                    emit_progress(len(run.frame_results) - 1, dup_item)
+                    if checkpoint_file is not None:
+                        save_checkpoint()
+                    next_emit_idx += 1
+                    continue
+                if next_emit_idx in completed_outcomes:
+                    emit_progress(len(run.frame_results), None)
+                    item, raw_res = completed_outcomes.pop(next_emit_idx)
+                    if dedup_enabled:
+                        remember_dedup_result(pixel_hashes.get(next_emit_idx), item, raw_res)
+                    run.frame_results.append(item)
+                    publish(item)
+                    run.processed_count = len(run.frame_results)
+                    emit_progress(len(run.frame_results) - 1, item)
+                    if checkpoint_file is not None:
+                        save_checkpoint()
+                    next_emit_idx += 1
+                    continue
+                break
+            return True
+
+        def _record_parallel_outcome(
+            idx: int,
+            ok_flag: bool,
+            raw_res: Any,
+            err_msg: str | None,
+            tb_text: str | None,
+            elapsed_s: float,
+        ) -> None:
+            frame = refs[idx]
+            ph = pixel_hashes.get(idx) if dedup_enabled else None
+            if not ok_flag:
+                item = FrameFitResult(
+                    frame=frame,
+                    status="failed",
+                    error=err_msg,
+                    traceback=tb_text,
+                    elapsed_s=elapsed_s,
+                    pixel_sha256=ph,
+                )
+                completed_outcomes[idx] = (item, None)
+            else:
+                result_status, quality_reason = _batch_result_status(raw_res)
+                if dedup_enabled and ph is not None:
+                    raw_res = _attach_dedup_metadata(
+                        raw_res,
+                        frame,
+                        is_duplicate_frame=False,
+                        duplicate_of_frame_id=None,
+                        pixel_sha256=ph,
+                    )
+                item = FrameFitResult(
+                    frame=frame,
+                    result=raw_res,
+                    status=result_status,
+                    error=quality_reason if result_status == "failed" else None,
+                    diagnostic=quality_reason if result_status == "warning" else None,
+                    elapsed_s=elapsed_s,
+                    is_duplicate_frame=False,
+                    duplicate_of_frame_id=None,
+                    pixel_sha256=ph,
+                )
+                completed_outcomes[idx] = (item, raw_res)
+
+        if len(work_queue) <= 1:
+            # Avoid spawning a Windows worker pool for 0 or 1 unique un-resumed frames.
+            actual_workers_used = 1
+            for idx in work_queue:
+                if cancelled():
+                    break
+                ok_flag, raw_res, err_msg, tb_text, elapsed_s, worker_telemetry = (
+                    _parallel_analyze_worker(analyze_frame, refs[idx], config)
+                )
+                batch_tracker.merge(worker_telemetry, propagate=False)
+                _record_parallel_outcome(idx, ok_flag, raw_res, err_msg, tb_text, elapsed_s)
+            if not drain_ready():
+                run.cancelled = True
+                emit_progress(len(run.frame_results), None)
+                mark_cancelled_tail(len(run.frame_results))
+        else:
+            use_process_pool = _can_pickle_for_process_pool(analyze_frame, config)
+            executor_cls = ProcessPoolExecutor if use_process_pool else ThreadPoolExecutor
+            pool_workers = max(1, min(effective_workers, len(work_queue)))
+            actual_workers_used = pool_workers
+            # Keep 2x pool_workers in flight so workers stay saturated without
+            # over-buffering large 2D PipelineResult pickles in Windows pipes.
+            max_in_flight = max(pool_workers * 2, 4)
+            queue_pos = 0
+
+            executor_kwargs: dict[str, Any] = {"max_workers": pool_workers}
+            if use_process_pool:
+                pool_policy = resolve_compute_policy()
+                cached_caps = (
+                    detect_compute_capabilities()
+                    if pool_policy.requested_backend != "cpu"
+                    else None
+                )
+                executor_kwargs["initializer"] = worker_process_initializer
+                executor_kwargs["initargs"] = (
+                    pool_policy.requested_backend,
+                    pool_policy.device_spec,
+                    cached_caps,
+                )
+
+            with executor_cls(**executor_kwargs) as executor:
+                in_flight: dict[Any, int] = {}
+
+                def fill_window() -> None:
+                    nonlocal queue_pos
+                    while (
+                        queue_pos < len(work_queue)
+                        and len(in_flight) < max_in_flight
+                        and not cancelled()
+                    ):
+                        idx = work_queue[queue_pos]
+                        queue_pos += 1
+                        fut = executor.submit(_parallel_analyze_worker, analyze_frame, refs[idx], config)
+                        in_flight[fut] = idx
+
                 fill_window()
+                while next_emit_idx < len(refs):
+                    if not drain_ready():
+                        run.cancelled = True
+                        for fut in list(in_flight):
+                            fut.cancel()
+                        emit_progress(len(run.frame_results), None)
+                        mark_cancelled_tail(len(run.frame_results))
+                        break
+                    if next_emit_idx >= len(refs):
+                        break
+                    if not in_flight:
+                        fill_window()
+                        if not in_flight:
+                            if cancelled():
+                                run.cancelled = True
+                                emit_progress(len(run.frame_results), None)
+                                mark_cancelled_tail(len(run.frame_results))
+                            break
+                    done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        idx = in_flight.pop(fut)
+                        try:
+                            ok_flag, raw_res, err_msg, tb_text, elapsed_s, worker_telemetry = (
+                                fut.result()
+                            )
+                            batch_tracker.merge(worker_telemetry, propagate=True)
+                        except Exception as exc:  # noqa: BLE001 - isolate pool crash per frame
+                            ok_flag = False
+                            raw_res = None
+                            err_msg = f"{type(exc).__name__}: {exc}"
+                            tb_text = traceback_module.format_exc()
+                            elapsed_s = 0.0
+                        _record_parallel_outcome(idx, ok_flag, raw_res, err_msg, tb_text, elapsed_s)
+                    fill_window()
     else:
         previous_result: Any = None
         previous_frame_key: str | None = None
@@ -3074,13 +3142,17 @@ def run_batch(
                     prefetch_futures.pop(frame_index, None)
 
                 try:
-                    result = _call_analyzer(
-                        analyze_frame,
-                        frame,
-                        initial,
-                        warm_start=mode == "warm_start",
-                        config=config,
-                    )
+                    with track_compute_execution(workers_used=1) as frame_tracker:
+                        try:
+                            result = _call_analyzer(
+                                analyze_frame,
+                                frame,
+                                initial,
+                                warm_start=mode == "warm_start",
+                                config=config,
+                            )
+                        finally:
+                            batch_tracker.merge(frame_tracker, propagate=False)
                 except AnalysisCancelled:
                     run.cancelled = True
                     emit_progress(len(run.frame_results), None)
@@ -3139,6 +3211,7 @@ def run_batch(
 
     run.processed_count = sum(item.status != "skipped" for item in run.frame_results)
     run.elapsed_s = __import__("time").perf_counter() - started_batch
+    run.compute_runtime = batch_tracker.summary(workers_used=actual_workers_used)
     if checkpoint_file is not None:
         save_checkpoint()
     return run

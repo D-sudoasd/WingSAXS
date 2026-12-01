@@ -56,6 +56,7 @@ class AzimuthalProfile:
     statistic: str = "mean"
     source: str | None = None
     flags: tuple[str, ...] = ()
+    compute_runtime: dict[str, Any] | None = None
 
     @property
     def q_center(self) -> float:
@@ -122,6 +123,7 @@ def measure_azimuthal_profile(
     n_bins: int = 360,
     statistic: str = "mean",
     source: str | None = None,
+    geometry_fingerprint: str | None = None,
 ) -> AzimuthalProfile:
     """Measure intensity versus azimuth over a fixed calibrated q annulus.
 
@@ -160,78 +162,87 @@ def measure_azimuthal_profile(
         except (TypeError, ValueError) as exc:
             raise ValueError("valid_mask must broadcast to the image shape") from exc
 
-    from .compute import gpu_bin_azimuthal_profile, resolve_compute_policy
+    from .compute import (
+        _decide_gpu_dispatch,
+        gpu_bin_azimuthal_profile,
+        resolve_compute_policy,
+        track_compute_execution,
+    )
     from ._observables_types import APPARENT_FLAGS, _flags_with_q_unit
 
-    policy = resolve_compute_policy()
-    if policy.uses_gpu and image.size >= policy.min_pixels:
-        binned = gpu_bin_azimuthal_profile(
-            image,
-            qx_array,
-            qy_array,
-            q_min=q_min,
-            q_max=q_max,
-            n_bins=n_bins,
-            valid_mask=usable,
-            angle_range="minus_pi_pi",
-            statistic=statistic,
-            exclude_zero_q=True,
-            require_finite_val_for_cand=False,
-        )
-        if int(np.sum(binned["candidate_counts"])) <= 0:
+    with track_compute_execution() as compute_tracker:
+        policy = resolve_compute_policy()
+        use_gpu, _dispatch_reason = _decide_gpu_dispatch(image.size, policy)
+        if use_gpu:
+            binned = gpu_bin_azimuthal_profile(
+                image,
+                qx_array,
+                qy_array,
+                q_min=q_min,
+                q_max=q_max,
+                n_bins=n_bins,
+                valid_mask=usable,
+                angle_range="minus_pi_pi",
+                statistic=statistic,
+                exclude_zero_q=True,
+                require_finite_val_for_cand=False,
+                geometry_fingerprint=geometry_fingerprint,
+            )
+            if int(np.sum(binned["candidate_counts"])) <= 0:
+                raise ValueError("q_window contains no finite q-map pixels")
+            angle_deg = np.mod(np.degrees(binned["centers"]), 360.0)
+            order = np.argsort(angle_deg)
+            angle_deg = angle_deg[order]
+            intensity = np.asarray(binned["intensity"], dtype=float)[order]
+            counts = np.asarray(binned["counts"], dtype=np.int64)[order]
+            geometry_counts = np.asarray(binned["candidate_counts"], dtype=np.int64)[order]
+            coverage = np.divide(
+                counts, geometry_counts, out=np.zeros(n_bins, dtype=float), where=geometry_counts > 0,
+            )
+            flags: list[str] = []
+            if binned["masked_in_window"]:
+                flags.append("masked_pixels_in_q_window")
+            if binned["nonfinite_in_window"]:
+                flags.append("nonfinite_intensity_in_q_window")
+            if not np.any(counts):
+                flags.append("no_measured_pixels_in_q_window")
+            q_unit_str = str(q_unit or "unknown")
+            spec_flags = _flags_with_q_unit(APPARENT_FLAGS, q_unit_str)
+            return AzimuthalProfile(
+                angle_deg=angle_deg,
+                intensity=intensity,
+                counts=counts,
+                geometry_counts=geometry_counts,
+                coverage=coverage,
+                q_min=float(q_min),
+                q_max=float(q_max),
+                q_unit=q_unit_str,
+                statistic=statistic,
+                source=None if source is None else str(source),
+                flags=tuple(dict.fromkeys((*flags, *spec_flags))),
+                compute_runtime=compute_tracker.summary(workers_used=1),
+            )
+
+        q = np.hypot(qx_array, qy_array)
+        # Azimuth is undefined at the beam centre (q=0), so those pixels do not
+        # contribute to any angular bin even when the numeric q interval includes 0.
+        geometry = np.isfinite(qx_array) & np.isfinite(qy_array) & np.isfinite(q) & (q > 0.0)
+        geometry &= (q >= q_min) & (q <= q_max)
+        if not np.any(geometry):
             raise ValueError("q_window contains no finite q-map pixels")
-        angle_deg = np.mod(np.degrees(binned["centers"]), 360.0)
-        order = np.argsort(angle_deg)
-        angle_deg = angle_deg[order]
-        intensity = np.asarray(binned["intensity"], dtype=float)[order]
-        counts = np.asarray(binned["counts"], dtype=np.int64)[order]
-        geometry_counts = np.asarray(binned["candidate_counts"], dtype=np.int64)[order]
-        coverage = np.divide(
-            counts, geometry_counts, out=np.zeros(n_bins, dtype=float), where=geometry_counts > 0,
-        )
-        flags: list[str] = []
-        if binned["masked_in_window"]:
-            flags.append("masked_pixels_in_q_window")
-        if binned["nonfinite_in_window"]:
-            flags.append("nonfinite_intensity_in_q_window")
-        if not np.any(counts):
-            flags.append("no_measured_pixels_in_q_window")
-        q_unit_str = str(q_unit or "unknown")
-        spec_flags = _flags_with_q_unit(APPARENT_FLAGS, q_unit_str)
-        return AzimuthalProfile(
-            angle_deg=angle_deg,
-            intensity=intensity,
-            counts=counts,
-            geometry_counts=geometry_counts,
-            coverage=coverage,
-            q_min=float(q_min),
-            q_max=float(q_max),
-            q_unit=q_unit_str,
+
+        # Reuse the app's canonical fixed-q angular integration for observed
+        # intensity/counts.  Recompute the denominator from finite q geometry so
+        # non-finite detector values are reported as lost coverage as well.
+        qmap = {"qx": qx_array, "qy": qy_array, "q_unit": str(q_unit or "unknown")}
+        spectrum = measure_angular_spectrum(
+            image,
+            qmap,
+            (q_min, q_max),
+            n_bins=n_bins,
             statistic=statistic,
-            source=None if source is None else str(source),
-            flags=tuple(dict.fromkeys((*flags, *spec_flags))),
+            mask=~usable | ~(q > 0.0),
         )
-
-    q = np.hypot(qx_array, qy_array)
-    # Azimuth is undefined at the beam centre (q=0), so those pixels do not
-    # contribute to any angular bin even when the numeric q interval includes 0.
-    geometry = np.isfinite(qx_array) & np.isfinite(qy_array) & np.isfinite(q) & (q > 0.0)
-    geometry &= (q >= q_min) & (q <= q_max)
-    if not np.any(geometry):
-        raise ValueError("q_window contains no finite q-map pixels")
-
-    # Reuse the app's canonical fixed-q angular integration for observed
-    # intensity/counts.  Recompute the denominator from finite q geometry so
-    # non-finite detector values are reported as lost coverage as well.
-    qmap = {"qx": qx_array, "qy": qy_array, "q_unit": str(q_unit or "unknown")}
-    spectrum = measure_angular_spectrum(
-        image,
-        qmap,
-        (q_min, q_max),
-        n_bins=n_bins,
-        statistic=statistic,
-        mask=~usable | ~(q > 0.0),
-    )
     angle_deg = np.mod(np.degrees(spectrum.angle), 360.0)
     order = np.argsort(angle_deg)
     angle_deg = angle_deg[order]
@@ -267,6 +278,7 @@ def measure_azimuthal_profile(
         statistic=statistic,
         source=None if source is None else str(source),
         flags=tuple(dict.fromkeys((*flags, *spectrum.flags))),
+        compute_runtime=compute_tracker.summary(workers_used=1),
     )
 
 

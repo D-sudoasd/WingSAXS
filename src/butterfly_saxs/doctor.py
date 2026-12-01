@@ -357,12 +357,17 @@ def _collect_compute_checks(
     compute_backend: str | None = None,
     gpu_device: str | None = None,
 ) -> tuple[list[DiagnosticCheck], dict[str, Any]]:
-    """Build non-blocking CPU/GPU/OpenCL/CUDA/RTX 5060 Ti readiness checks."""
+    """Build non-blocking CPU/RAM/GPU/OpenCL/CUDA readiness checks."""
 
     from .compute import detect_compute_capabilities, resolve_compute_policy
 
     caps = detect_compute_capabilities()
     policy = resolve_compute_policy(backend=compute_backend, device=gpu_device, capabilities=caps)
+    ram_note = (
+        f", {caps.total_ram_mb / 1024.0:.1f} GB RAM ({caps.available_ram_mb / 1024.0:.1f} GB avail)"
+        if caps.total_ram_mb > 0
+        else ""
+    )
     checks: list[DiagnosticCheck] = [
         DiagnosticCheck(
             name="CPU Cores",
@@ -370,8 +375,8 @@ def _collect_compute_checks(
             required=False,
             ok=caps.physical_cores >= 1,
             detail=(
-                f"{caps.physical_cores} physical / {caps.logical_cores} logical cores "
-                f"(auto workers={policy.workers}, model={caps.cpu_model})"
+                f"{caps.physical_cores} physical / {caps.logical_cores} logical cores"
+                f"{ram_note} (auto workers={policy.workers}, model={caps.cpu_model})"
             ),
         )
     ]
@@ -451,18 +456,18 @@ def _collect_compute_checks(
             required=False,
             ok=cuda_ok,
             detail="; ".join(cuda_parts),
-            remediation="Optional: install cupy-cuda12x/13x or PyTorch cu128+ for native CUDA (PyOpenCL GPU remains active).",
+            remediation="Optional: install a CUDA-matched CuPy or PyTorch build for native CUDA acceleration (PyOpenCL GPU remains active).",
         )
     )
 
     checks.append(
         DiagnosticCheck(
-            name="RTX 5060 Ti (sm_120) Readiness",
+            name="GPU Architecture Forward Readiness (e.g. Blackwell sm_120)",
             category="compute",
             required=False,
             ok=caps.blackwell_sm120_ready,
             detail=" | ".join(caps.blackwell_readiness_notes),
-            remediation='Install pyopencl (pip install -e ".[gpu]") for day-1 NVIDIA Blackwell driver JIT.',
+            remediation='Install pyopencl (pip install -e ".[gpu]") for driver-JIT OpenCL GPU support across NVIDIA architectures.',
         )
     )
 

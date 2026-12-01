@@ -38,6 +38,7 @@ class Density2DProfile:
     q_unit: str = "unknown"
     source: str | None = None
     flags: tuple[str, ...] = ()
+    compute_runtime: Mapping[str, Any] | None = None
 
     @property
     def n_supported_bins(self) -> int:
@@ -115,6 +116,7 @@ def measure_density2d_profile(
     valid_mask: Any = None,
     q_unit: str = "unknown",
     source: Any = None,
+    geometry_fingerprint: str | None = None,
 ) -> Density2DProfile:
     """Measure the mean intensity in linear q bins inside a selected sector.
 
@@ -150,19 +152,22 @@ def measure_density2d_profile(
         except (TypeError, ValueError) as exc:
             raise ValueError("valid_mask must broadcast to the image shape") from exc
 
-    from .compute import gpu_bin_sector_profile
+    from .compute import gpu_bin_sector_profile, track_compute_execution
 
-    binned = gpu_bin_sector_profile(
-        image,
-        qx_map,
-        qy_map,
-        q_min=q_min,
-        q_max=q_max,
-        azimuth_center_deg=center,
-        azimuth_half_width_deg=half_width,
-        n_q=n_q,
-        valid_mask=usable,
-    )
+    with track_compute_execution() as compute_tracker:
+        binned = gpu_bin_sector_profile(
+            image,
+            qx_map,
+            qy_map,
+            q_min=q_min,
+            q_max=q_max,
+            azimuth_center_deg=center,
+            azimuth_half_width_deg=half_width,
+            n_q=n_q,
+            valid_mask=usable,
+            geometry_fingerprint=geometry_fingerprint,
+        )
+    compute_runtime = compute_tracker.summary(workers_used=1)
     bin_flags = binned["flags"]
     if not bin_flags["has_geometry"]:
         raise ValueError("selected q window and angular sector contain no finite q-map pixels")
@@ -195,6 +200,7 @@ def measure_density2d_profile(
         q_unit=str(q_unit or "unknown"),
         source=None if source is None else str(source),
         flags=tuple(flags),
+        compute_runtime=compute_runtime,
     )
 
 
@@ -527,6 +533,7 @@ def analyze_density2d(
     q_unit: str = "unknown",
     source: Any = None,
     models: tuple[str, ...] | list[str] = ("power_law", "ornstein_zernike"),
+    geometry_fingerprint: str | None = None,
 ) -> Density2DResult:
     """Measure one 2-D q sector and fit the selected empirical models."""
 
@@ -541,6 +548,7 @@ def analyze_density2d(
         valid_mask=valid_mask,
         q_unit=q_unit,
         source=source,
+        geometry_fingerprint=geometry_fingerprint,
     )
     fits = fit_density_fluctuation(profile, models=models)
     flags = ["empirical_models_do_not_determine_unique_structure"]

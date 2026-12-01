@@ -1170,6 +1170,8 @@ class StreamingBatchExporter:
             )
             if run is not None and run.producer_identity is not None:
                 provenance["producer_identity"] = run.producer_identity
+            if run is not None and run.compute_runtime is not None:
+                provenance["compute_runtime"] = _json_safe(run.compute_runtime)
             provenance["exporter_identity"] = self._exporter_identity
             if (self.resume and self._old_producer != current_producer
                     and any(item.resumed for item in self._compact_results)):
@@ -1486,6 +1488,8 @@ def _export_batch_locked(
             user_provenance=provenance,
             resolved_config=(batch.resolved_config if isinstance(batch, BatchRunResult) else None),
         )
+        if isinstance(batch, BatchRunResult) and batch.compute_runtime is not None:
+            provenance_value["compute_runtime"] = _json_safe(batch.compute_runtime)
         manifest_value = {
             "created_at": created_at,
             "mode": mode,
