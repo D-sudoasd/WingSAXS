@@ -91,6 +91,15 @@ def handle_doctor(args: argparse.Namespace) -> int:
         argv.append("--json")
     if args.quiet:
         argv.append("--quiet")
+    if getattr(args, "benchmark", False):
+        argv.append("--benchmark")
+    bench_shape = getattr(args, "benchmark_shape", None)
+    if bench_shape is not None:
+        argv.extend(["--benchmark-shape", f"{bench_shape[0]}x{bench_shape[1]}"])
+    if getattr(args, "compute", None) is not None:
+        argv.extend(["--compute", str(args.compute)])
+    if getattr(args, "gpu_device", None) is not None:
+        argv.extend(["--gpu-device", str(args.gpu_device)])
     return int(doctor_main(argv))
 
 

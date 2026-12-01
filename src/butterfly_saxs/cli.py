@@ -21,6 +21,7 @@ from ._cli.common import (
     _REPORT_DEFAULT_FORMATS,
     _REPORT_FORMATS,
     _BatchFrameAnalyzer,
+    add_compute_options as _add_compute_options,
     add_refinement_options as _add_refinement_options,
     analysis_overrides as _analysis_overrides,
     emit_error as _emit_error,
@@ -28,6 +29,7 @@ from ._cli.common import (
     integer_at_least as _integer_at_least,
     parse_beamstop_radius as _beamstop_radius,
     parse_shape as _shape,
+    parse_workers as _parse_workers,
     pipeline_symbol as _pipeline_symbol,
     print_json as _print_json,
 )
@@ -118,6 +120,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print nothing; communicate readiness through the exit code.",
     )
+    doctor_parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="Run live GPU vs CPU 2D SAXS compute benchmarks and parity checks.",
+    )
+    doctor_parser.add_argument(
+        "--benchmark-shape",
+        type=_shape,
+        default=None,
+        metavar="HxW",
+        help="Synthetic detector shape for --benchmark (default 1024x1024).",
+    )
+    _add_compute_options(doctor_parser)
 
     inspect_parser = sub.add_parser("inspect", help="检查图像、q 空间和基础观测量")
     inspect_parser.add_argument("input", nargs="?", help="CBF/EDF/TIF/NPY/NPZ/HDF5 图像")
@@ -154,6 +169,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inspect_parser.add_argument("-o", "--output", help="可选 JSON 输出路径")
     inspect_parser.add_argument("--force", action="store_true", help="允许覆盖已有输出")
+    _add_compute_options(inspect_parser)
 
     analyze_parser = sub.add_parser("analyze", help="分析单帧并拟合对称双椭圆")
     analyze_parser.add_argument("input", nargs="?", help="输入图像")
@@ -225,6 +241,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="科研图中栅格内容的分辨率（默认 600 dpi）",
     )
     _add_refinement_options(analyze_parser)
+    _add_compute_options(analyze_parser)
 
     package_parser = sub.add_parser(
         "package", help="汇总已有批次的数据和图，无需重新拟合或绘图"
@@ -415,10 +432,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     batch_parser.add_argument(
         "--workers",
-        type=_integer_at_least(1, "workers"),
-        default=None,
-        metavar="N",
-        help="独立拟合模式并行 worker 数（映射到 max_workers；默认 1，warm_start 自动顺序执行）",
+        "--max-workers",
+        dest="workers",
+        type=_parse_workers,
+        default="auto",
+        metavar="N|auto",
+        help="独立拟合模式并行 worker 数（映射到 max_workers；默认 auto 自动匹配物理核心，warm_start 使用顺序拟合+CPU I/O 预取）",
     )
     batch_parser.add_argument(
         "--uncertainty-dataset",
@@ -445,6 +464,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="预期亮桥/对称轴约定：draw（默认，与拉伸轴一致）或 reference（垂直拉伸轴，适用于赤道翼）",
     )
     _add_refinement_options(batch_parser)
+    _add_compute_options(batch_parser)
 
     synthetic_parser = sub.add_parser(
         "synthetic", help="生成可重复的蝴蝶状二维测试花样"
@@ -718,6 +738,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="以严格 JSON 输出诊断建议（stdout 默认即为严格 JSON）",
     )
+    _add_compute_options(advise_parser)
 
     campaign_parser = sub.add_parser(
         "campaign",
@@ -772,16 +793,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     campaign_parser.add_argument(
         "--workers",
-        type=_integer_at_least(1, "workers"),
-        default=None,
-        metavar="N",
-        help="多样品并行 worker 数（映射到 max_workers；默认 1 顺序执行）",
+        "--max-workers",
+        dest="workers",
+        type=_parse_workers,
+        default="auto",
+        metavar="N|auto",
+        help="多样品并行 worker 数（映射到 max_workers；默认 auto 自动匹配物理核心）",
     )
     campaign_parser.add_argument(
         "--json",
         action="store_true",
         help="以严格 JSON 输出汇总（stdout 默认即为严格 JSON）",
     )
+    _add_compute_options(campaign_parser)
     return parser
 
 
@@ -801,7 +825,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     command = args.command or "describe"
-    try:
+    compute_arg = getattr(args, "compute", None)
+    gpu_device_arg = getattr(args, "gpu_device", None)
+
+    def _dispatch() -> int:
         if command in {"describe", "doctor", "inspect", "analyze", "advise", "synthetic", "gui"}:
             from ._cli import single
 
@@ -846,6 +873,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
             return reporting_handlers[command](args)
         parser.error(f"未知命令：{command}")
+        return 2  # pragma: no cover - parser.error raises SystemExit
+
+    try:
+        if compute_arg is not None or gpu_device_arg is not None:
+            from .compute import use_compute_policy
+
+            with use_compute_policy(backend=compute_arg, device=gpu_device_arg):
+                return _dispatch()
+        return _dispatch()
     except AnalysisCancelled as exc:
         _emit_error(exc, exit_code=1, command=command, code="cancelled")
         return 1

@@ -20,6 +20,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from .compute import pyfai_integrate1d, pyfai_integrate2d, resolve_pyfai_method
+
 
 class GeometryError(ValueError):
     """A PONI file or geometry map cannot satisfy the strict contract."""
@@ -842,6 +844,9 @@ __all__ = [
     "load_poni",
     "make_qmap",
     "pixel_qmap",
+    "pyfai_integrate1d",
+    "pyfai_integrate2d",
     "qmap_from_poni",
     "q_map_from_poni",
+    "resolve_pyfai_method",
 ]

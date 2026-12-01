@@ -479,8 +479,9 @@ def _handle_batch_locked(
     optional_batch_kwargs: dict[str, Any] = {}
     if getattr(args, "deduplicate_frames", False):
         optional_batch_kwargs["deduplicate_identical_frames"] = True
-    if getattr(args, "workers", None) is not None:
-        optional_batch_kwargs["max_workers"] = int(args.workers)
+    workers_arg = getattr(args, "workers", None)
+    if workers_arg is not None:
+        optional_batch_kwargs["max_workers"] = workers_arg
     if effective_beamstop is not None:
         optional_batch_kwargs["beamstop_radius_px"] = effective_beamstop
     accepted_batch_kwargs, unsupported_batch_kwargs = filter_supported_kwargs(
@@ -490,7 +491,10 @@ def _handle_batch_locked(
     )
     if unsupported_batch_kwargs:
         warn_names = [
-            name for name in unsupported_batch_kwargs if name != "beamstop_radius_px"
+            name
+            for name in unsupported_batch_kwargs
+            if name != "beamstop_radius_px"
+            and not (name == "max_workers" and workers_arg == "auto")
         ]
         if warn_names:
             print(
@@ -858,8 +862,9 @@ def handle_campaign(args: argparse.Namespace) -> int:
         optional_campaign_kwargs["beamstop_radius_px"] = args.beamstop_radius_px
     if getattr(args, "deduplicate_frames", False):
         optional_campaign_kwargs["deduplicate_identical_frames"] = True
-    if getattr(args, "workers", None) is not None:
-        optional_campaign_kwargs["max_workers"] = int(args.workers)
+    workers_arg = getattr(args, "workers", None)
+    if workers_arg is not None:
+        optional_campaign_kwargs["max_workers"] = workers_arg
 
     base_accepted, _ = filter_supported_kwargs(runner, kwargs)
     opt_accepted, opt_unsupported = filter_supported_kwargs(
@@ -867,9 +872,14 @@ def handle_campaign(args: argparse.Namespace) -> int:
         optional_campaign_kwargs,
         aliases={"deduplicate_identical_frames": ("deduplicate_frames",)},
     )
-    if opt_unsupported:
+    warn_opt = [
+        name
+        for name in opt_unsupported
+        if not (name == "max_workers" and workers_arg == "auto")
+    ]
+    if warn_opt:
         print(
-            f"警告：当前 run_campaign 尚不支持参数 ({', '.join(opt_unsupported)})，已回退默认执行。",
+            f"警告：当前 run_campaign 尚不支持参数 ({', '.join(warn_opt)})，已回退默认执行。",
             file=sys.stderr,
         )
     call_kwargs = {**base_accepted, **opt_accepted}

@@ -3321,7 +3321,7 @@ def batch_analyze(
     result_sink: Any = None,
     beamstop_radius_px: float | str | None = None,
     deduplicate_identical_frames: bool = False,
-    max_workers: int = 1,
+    max_workers: int | str = 1,
     uncertainty_dataset: str | None = None,
     include_physics: bool = False,
     intensity_mode: str = "calibrated",
@@ -3353,8 +3353,10 @@ def batch_analyze(
     for ref in refs:
         stem_counts[ref.path.stem.casefold()] = stem_counts.get(ref.path.stem.casefold(), 0) + 1
 
+    from .compute import resolve_workers
+
     resolved_mode = str(_config_value(config, "batch_mode", "independent"))
-    resolved_workers = int(max_workers)
+    resolved_workers = resolve_workers(max_workers, n_tasks=len(refs), allow_zero_auto=True)
     use_picklable_analyzer = resolved_workers > 1 and resolved_mode == "independent" and cancel_event is None
 
     if use_picklable_analyzer:
@@ -3494,7 +3496,14 @@ def _run_project_bounded(
             analysis.get("deduplicate_frames", False),
         )
     )
-    max_workers = int(analysis.get("max_workers", 1) or 1)
+    from .compute import resolve_workers
+
+    raw_project_workers = analysis.get("max_workers", 1)
+    max_workers = resolve_workers(
+        1 if raw_project_workers is None else raw_project_workers,
+        n_tasks=len(values),
+        allow_zero_auto=True,
+    )
     series = analysis.get("series")
     start = analysis.get("start")
     stop = analysis.get("stop")

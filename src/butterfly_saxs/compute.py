@@ -1,0 +1,3437 @@
+"""Unified GPU + multi-core CPU compute engine for WingSAXS.
+
+This module implements the cross-project SAXS compute contract:
+
+- ``SAXS_COMPUTE_BACKEND=auto|gpu|cuda|opencl|cpu`` (default ``auto``)
+- ``SAXS_GPU_DEVICE=auto|<platform>:<device>|<cuda_idx>|<name_substr>`` (default ``auto``)
+- ``SAXS_WORKERS=auto|<int>`` (default ``auto``)
+
+Design invariants
+-----------------
+1. **Stdlib-only at import time**: importing ``butterfly_saxs.compute`` must never
+   import ``numpy``, ``scipy``, ``pyopencl``, ``cupy``, ``torch``, ``pyFAI``, or
+   ``psutil`` so ``bsaxs --help``, ``bsaxs describe``, and ``bsaxs doctor`` stay
+   fast and dependency-free.
+2. **Discrete GPU priority**: discrete NVIDIA GPUs (RTX / GTX / GeForce / Quadro /
+   Tesla / Blackwell ``sm_120``) always outrank integrated GPUs such as AMD
+   ``gfx1036`` (1 CU) or Intel UHD/Iris regardless of reported shared memory size.
+   Under ``device="auto"``, 1-2 CU integrated GPUs are never auto-selected.
+3. **Blackwell (RTX 5060 Ti ``sm_120``) forward compatibility**: backend probe order
+   is ``cupy`` -> ``torch.cuda`` (with live kernel smoke-test catching arch mismatch)
+   -> ``pyopencl`` (NVIDIA driver JIT works on GTX 1070 today and RTX 5060 Ti day-1)
+   -> ``numpy`` CPU fallback.  Unavailable or incompatible GPUs fall back gracefully
+   without crashing.
+4. **Scientific parity**: all GPU kernels accumulate sums in float64 (when supported)
+   with exact bin-edge parity against the NumPy reference paths and never invent
+   masked pixels or alter scientific semantics.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+import math
+import os
+import platform
+import re
+import threading
+import time
+from typing import Any
+import warnings
+
+
+ENV_COMPUTE_BACKEND = "SAXS_COMPUTE_BACKEND"
+ENV_GPU_DEVICE = "SAXS_GPU_DEVICE"
+ENV_WORKERS = "SAXS_WORKERS"
+ENV_GPU_MIN_PIXELS = "SAXS_GPU_MIN_PIXELS"
+
+VALID_COMPUTE_BACKENDS: tuple[str, ...] = ("auto", "gpu", "cuda", "opencl", "cpu")
+DEFAULT_GPU_MIN_PIXELS = 131_072  # 256x512 / ~362x362 pixels
+
+_BLAS_THREAD_ENV_KEYS: tuple[str, ...] = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "BLIS_NUM_THREADS",
+)
+
+# Device classification tokens (case-insensitive)
+_DISCRETE_NVIDIA_TOKENS: tuple[str, ...] = (
+    "nvidia",
+    "geforce",
+    "rtx",
+    "gtx",
+    "quadro",
+    "tesla",
+    "titan",
+    "blackwell",
+    "ampere",
+    "hopper",
+    "ada",
+    "l40",
+    "a100",
+    "h100",
+    "h200",
+    "b100",
+    "b200",
+    "5060",
+    "5070",
+    "5080",
+    "5090",
+    "4060",
+    "4070",
+    "4080",
+    "4090",
+    "3060",
+    "3070",
+    "3080",
+    "3090",
+    "1070",
+    "1080",
+)
+
+_INTEGRATED_GPU_TOKENS: tuple[str, ...] = (
+    "gfx1036",
+    "gfx1035",
+    "gfx1103",
+    "gfx90c",
+    "gfx902",
+    "radeon(tm) graphics",
+    "amd radeon graphics",
+    "amd radeon(tm) graphics",
+    "radeon vega",
+    "intel(r) uhd",
+    "intel uhd",
+    "intel(r) iris",
+    "intel iris",
+    "intel(r) hd graphics",
+    "intel hd graphics",
+    "llvmpipe",
+    "microsoft basic",
+    "swiftshader",
+    "apple m",
+)
+
+_DISCRETE_AMD_INTEL_TOKENS: tuple[str, ...] = (
+    "radeon rx",
+    "radeon pro",
+    "instinct",
+    "firepro",
+    "arc a",
+    "arc b",
+    "arc pro",
+)
+
+_PLATFORM_DEVICE_RE = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*$")
+_INT_RE = re.compile(r"^\s*\d+\s*$")
+
+
+@dataclass(frozen=True)
+class GPUDeviceInfo:
+    """Normalized descriptor for one probed GPU or OpenCL device."""
+
+    backend: str
+    name: str
+    vendor: str
+    platform_name: str
+    platform_index: int
+    device_index: int
+    compute_units: int
+    memory_mb: int
+    fp64: bool
+    device_type: str = "GPU"
+    is_discrete: bool = False
+    is_integrated: bool = False
+    is_nvidia: bool = False
+    compute_capability: tuple[int, int] | None = None
+    driver_version: str = ""
+
+    @property
+    def selector(self) -> str:
+        if self.backend == "opencl":
+            return f"{self.platform_index}:{self.device_index}"
+        return str(self.device_index)
+
+    @property
+    def rank_score(self) -> tuple[int, int, int, int, int, int]:
+        return score_gpu_device(self)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["selector"] = self.selector
+        payload["rank_score"] = list(self.rank_score)
+        if self.compute_capability is not None:
+            payload["compute_capability"] = list(self.compute_capability)
+        return payload
+
+
+@dataclass(frozen=True)
+class ComputeCapabilities:
+    """Cached, thread-safe snapshot of CPU and GPU capabilities."""
+
+    physical_cores: int
+    logical_cores: int
+    cpu_model: str
+    recommended_workers: int
+    cupy_available: bool
+    cupy_usable: bool
+    cupy_version: str | None
+    cupy_error: str | None
+    cupy_devices: tuple[GPUDeviceInfo, ...]
+    torch_available: bool
+    torch_cuda_available: bool
+    torch_cuda_usable: bool
+    torch_version: str | None
+    torch_cuda_version: str | None
+    torch_arch_list: tuple[str, ...]
+    torch_error: str | None
+    torch_devices: tuple[GPUDeviceInfo, ...]
+    pyopencl_available: bool
+    pyopencl_version: str | None
+    pyopencl_error: str | None
+    opencl_devices: tuple[GPUDeviceInfo, ...]
+    selected_opencl_device: GPUDeviceInfo | None
+    rejected_igpu_devices: tuple[GPUDeviceInfo, ...]
+    pyfai_available: bool
+    pyfai_version: str | None
+    pyfai_opencl_available: bool
+    preferred_backend: str
+    blackwell_sm120_ready: bool
+    blackwell_readiness_notes: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cpu": {
+                "physical_cores": self.physical_cores,
+                "logical_cores": self.logical_cores,
+                "model": self.cpu_model,
+                "recommended_workers": self.recommended_workers,
+            },
+            "cuda": {
+                "cupy_available": self.cupy_available,
+                "cupy_usable": self.cupy_usable,
+                "cupy_version": self.cupy_version,
+                "cupy_error": self.cupy_error,
+                "cupy_devices": [d.to_dict() for d in self.cupy_devices],
+                "torch_available": self.torch_available,
+                "torch_cuda_available": self.torch_cuda_available,
+                "torch_cuda_usable": self.torch_cuda_usable,
+                "torch_version": self.torch_version,
+                "torch_cuda_version": self.torch_cuda_version,
+                "torch_arch_list": list(self.torch_arch_list),
+                "torch_error": self.torch_error,
+                "torch_devices": [d.to_dict() for d in self.torch_devices],
+            },
+            "opencl": {
+                "available": self.pyopencl_available,
+                "version": self.pyopencl_version,
+                "error": self.pyopencl_error,
+                "devices": [d.to_dict() for d in self.opencl_devices],
+                "selected_device": (
+                    None
+                    if self.selected_opencl_device is None
+                    else self.selected_opencl_device.to_dict()
+                ),
+                "rejected_igpu_devices": [d.to_dict() for d in self.rejected_igpu_devices],
+            },
+            "pyfai": {
+                "available": self.pyfai_available,
+                "version": self.pyfai_version,
+                "opencl_available": self.pyfai_opencl_available,
+            },
+            "preferred_backend": self.preferred_backend,
+            "blackwell_sm120_ready": self.blackwell_sm120_ready,
+            "blackwell_readiness_notes": list(self.blackwell_readiness_notes),
+        }
+
+
+@dataclass(frozen=True)
+class ComputePolicy:
+    """Resolved runtime compute policy for one execution context."""
+
+    requested_backend: str
+    effective_backend: str
+    device_spec: str
+    selected_device: GPUDeviceInfo | None
+    workers: int
+    min_pixels: int
+    fallback_reason: str | None = None
+
+    @property
+    def uses_gpu(self) -> bool:
+        return self.effective_backend in {"cupy", "torch_cuda", "opencl"}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "requested_backend": self.requested_backend,
+            "effective_backend": self.effective_backend,
+            "uses_gpu": self.uses_gpu,
+            "device_spec": self.device_spec,
+            "selected_device": (
+                None if self.selected_device is None else self.selected_device.to_dict()
+            ),
+            "workers": self.workers,
+            "min_pixels": self.min_pixels,
+            "fallback_reason": self.fallback_reason,
+        }
+
+
+_CAPABILITY_LOCK = threading.RLock()
+_CACHED_CAPABILITIES: ComputeCapabilities | None = None
+_THREAD_POLICY = threading.local()
+
+
+def normalize_compute_backend(value: str | None) -> str:
+    """Validate and normalize a compute backend selector."""
+
+    if value is None or not str(value).strip():
+        return "auto"
+    token = str(value).strip().lower().replace("-", "_")
+    aliases = {
+        "auto": "auto",
+        "gpu": "gpu",
+        "cuda": "cuda",
+        "cupy": "cuda",
+        "torch": "cuda",
+        "opencl": "opencl",
+        "ocl": "opencl",
+        "cpu": "cpu",
+        "numpy": "cpu",
+        "none": "cpu",
+    }
+    normalized = aliases.get(token)
+    if normalized is None:
+        allowed = ", ".join(VALID_COMPUTE_BACKENDS)
+        raise ValueError(
+            f"invalid compute backend {value!r}; expected one of: {allowed}"
+        )
+    return normalized
+
+
+def classify_gpu_device(
+    name: str,
+    *,
+    vendor: str = "",
+    platform_name: str = "",
+    compute_units: int = 0,
+    device_type: str = "GPU",
+) -> tuple[bool, bool, bool]:
+    """Return ``(is_discrete, is_integrated, is_nvidia)`` for a device descriptor."""
+
+    name_l = str(name or "").strip().lower()
+    vendor_l = str(vendor or "").strip().lower()
+    plat_l = str(platform_name or "").strip().lower()
+    dtype_l = str(device_type or "GPU").strip().upper()
+    combined = f"{name_l} {vendor_l} {plat_l}"
+
+    is_gpu = "GPU" in dtype_l
+    if not is_gpu:
+        return False, False, False
+
+    is_nvidia = (
+        "nvidia" in vendor_l
+        or "nvidia" in plat_l
+        or any(tok in name_l for tok in _DISCRETE_NVIDIA_TOKENS)
+    )
+    if is_nvidia and "tegra" not in name_l:
+        return True, False, True
+
+    if any(tok in combined for tok in _INTEGRATED_GPU_TOKENS):
+        return False, True, False
+
+    if any(tok in name_l for tok in _DISCRETE_AMD_INTEL_TOKENS):
+        if compute_units <= 0 or compute_units >= 4:
+            return True, False, False
+
+    # AMD/Intel OpenCL GPU with <= 2 compute units (e.g. Ryzen 9950X3D gfx1036 1 CU)
+    # is an integrated display iGPU, never a discrete compute accelerator.
+    if compute_units > 0 and compute_units <= 2 and (
+        "amd" in combined or "advanced micro devices" in combined or "intel" in combined
+    ):
+        return False, True, False
+
+    if "intel" in vendor_l and compute_units <= 8:
+        return False, True, False
+
+    # Unknown GPU with substantial compute units (>= 8) is treated as discrete.
+    if compute_units >= 8:
+        return True, False, is_nvidia
+    return False, False, is_nvidia
+
+
+def score_gpu_device(device: GPUDeviceInfo) -> tuple[int, int, int, int, int, int]:
+    """Deterministic hardware priority tuple (higher is better).
+
+    Discrete NVIDIA GPUs strictly outrank discrete non-NVIDIA GPUs, which
+    strictly outrank unknown/integrated GPUs.  Shared system memory on an
+    integrated GPU (e.g. 36 GB on AMD ``gfx1036``) can NEVER outweigh the
+    discrete tier or compute-unit count.
+    """
+
+    is_gpu = 1 if "GPU" in str(device.device_type).upper() else 0
+    if device.is_discrete:
+        tier = 2
+    elif device.is_integrated:
+        tier = 0
+    else:
+        tier = 1
+    nvidia_discrete = 1 if (device.is_nvidia and device.is_discrete) else 0
+    fp64_score = 1 if device.fp64 else 0
+    cu_score = max(0, int(device.compute_units))
+    mem_score = max(0, int(device.memory_mb))
+    return (is_gpu, tier, nvidia_discrete, fp64_score, cu_score, mem_score)
+
+
+def rank_gpu_devices(devices: Sequence[GPUDeviceInfo]) -> list[GPUDeviceInfo]:
+    """Return devices sorted from highest to lowest compute priority."""
+
+    return sorted(
+        devices,
+        key=lambda d: (
+            score_gpu_device(d),
+            -int(d.platform_index),
+            -int(d.device_index),
+        ),
+        reverse=True,
+    )
+
+
+def select_gpu_device(
+    devices: Sequence[GPUDeviceInfo],
+    device_spec: str | None = "auto",
+    *,
+    allow_integrated_auto: bool = False,
+) -> GPUDeviceInfo | None:
+    """Select one GPU device honoring ``SAXS_GPU_DEVICE`` syntax.
+
+    Supported ``device_spec`` forms:
+    - ``"auto"`` (or empty/``None``): highest-ranked non-integrated GPU
+      (never selects 1-CU ``gfx1036`` unless ``allow_integrated_auto=True``).
+    - ``"<platform>:<device>"``: exact OpenCL platform & device index match.
+    - ``"<idx>"``: CUDA/OpenCL numeric index (matches ``device_index`` first,
+      then positional index in ranked list).
+    - ``"<name_substr>"``: case-insensitive substring match against device name,
+      vendor, or platform name (highest-ranked match wins).
+    """
+
+    if not devices:
+        return None
+    ranked = rank_gpu_devices(devices)
+    spec = "auto" if device_spec is None or not str(device_spec).strip() else str(device_spec).strip()
+    spec_lower = spec.lower()
+
+    if spec_lower == "auto":
+        for dev in ranked:
+            if "GPU" not in dev.device_type.upper():
+                continue
+            if dev.is_integrated and not allow_integrated_auto:
+                continue
+            return dev
+        return None
+
+    m_pd = _PLATFORM_DEVICE_RE.match(spec)
+    if m_pd is not None:
+        plat_idx, dev_idx = int(m_pd.group(1)), int(m_pd.group(2))
+        for dev in devices:
+            if dev.platform_index == plat_idx and dev.device_index == dev_idx:
+                return dev
+        return None
+
+    if _INT_RE.match(spec):
+        idx = int(spec)
+        # Prefer exact device_index match among discrete GPUs first, then all.
+        discrete_matches = [d for d in ranked if d.is_discrete and d.device_index == idx]
+        if discrete_matches:
+            return discrete_matches[0]
+        all_matches = [d for d in ranked if d.device_index == idx]
+        if all_matches:
+            return all_matches[0]
+        if 0 <= idx < len(ranked):
+            return ranked[idx]
+        # Fall through to substring match so numeric model tokens like "5060" or "1070" work!
+
+    # Substring match across name / platform / vendor; pick highest-ranked hit.
+    matches = [
+        d
+        for d in ranked
+        if spec_lower in d.name.lower()
+        or spec_lower in d.platform_name.lower()
+        or spec_lower in d.vendor.lower()
+    ]
+    return matches[0] if matches else None
+
+
+def detect_cpu_topology() -> dict[str, Any]:
+    """Detect physical/logical CPU counts and recommended worker count."""
+
+    logical = os.cpu_count() or 1
+    physical: int | None = None
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        physical = psutil.cpu_count(logical=False)
+    except Exception:
+        physical = None
+    if physical is None or physical < 1:
+        physical = max(1, logical // 2) if logical >= 4 else logical
+    # Cap auto worker pool to physical cores (Ryzen 9950X3D -> 16 workers, leaving
+    # 16 hyperthreads for OS/I/O/GPU driver dispatch without BLAS oversubscription).
+    recommended = max(1, min(int(physical), 32))
+    cpu_model = platform.processor() or platform.machine() or "unknown"
+    return {
+        "physical_cores": int(physical),
+        "logical_cores": int(logical),
+        "cpu_model": str(cpu_model),
+        "recommended_workers": int(recommended),
+    }
+
+
+def resolve_workers(
+    workers: int | str | None = "auto",
+    *,
+    n_tasks: int | None = None,
+    allow_zero_auto: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Resolve worker count from explicit argument, ``SAXS_WORKERS``, or CPU cores.
+
+    - Explicit integer ``workers >= 1`` (including ``workers=1``) is returned verbatim
+      (optionally capped by ``n_tasks`` only when ``auto`` is requested).
+    - ``"auto"`` or ``None`` (or ``0`` when ``allow_zero_auto=True``) checks
+      ``SAXS_WORKERS`` and otherwise sizes to physical CPU cores.
+    - Negative integers or invalid strings raise ``ValueError``.
+    """
+
+    source_env = os.environ if env is None else env
+    raw: Any = workers
+
+    if isinstance(raw, bool):
+        raise ValueError("max_workers/workers must be a positive integer or 'auto'")
+
+    is_auto = False
+    if raw is None:
+        is_auto = True
+    elif isinstance(raw, str):
+        token = raw.strip().lower()
+        if token in {"", "auto"}:
+            is_auto = True
+        else:
+            try:
+                parsed = int(token)
+            except ValueError as exc:
+                raise ValueError(
+                    f"max_workers/workers must be a positive integer or 'auto', got {raw!r}"
+                ) from exc
+            if parsed == 0 and allow_zero_auto:
+                is_auto = True
+            elif parsed < 1:
+                raise ValueError(f"max_workers/workers must be >= 1 or 'auto', got {raw!r}")
+            else:
+                return int(parsed)
+    elif isinstance(raw, int):
+        if raw == 0 and allow_zero_auto:
+            is_auto = True
+        elif raw < 1:
+            raise ValueError(f"max_workers/workers must be >= 1 or 'auto', got {raw!r}")
+        else:
+            return int(raw)
+    else:
+        try:
+            # Handle numpy integer scalars without importing numpy
+            if hasattr(raw, "__index__"):
+                parsed_int = int(raw.__index__())
+                if parsed_int == 0 and allow_zero_auto:
+                    is_auto = True
+                elif parsed_int < 1:
+                    raise ValueError(f"max_workers/workers must be >= 1 or 'auto', got {raw!r}")
+                else:
+                    return parsed_int
+            raise TypeError
+        except (TypeError, ValueError) as exc:
+            if isinstance(exc, ValueError):
+                raise
+            raise ValueError(
+                f"max_workers/workers must be a positive integer or 'auto', got {raw!r}"
+            ) from exc
+
+    if is_auto:
+        env_raw = str(source_env.get(ENV_WORKERS, "auto") or "auto").strip().lower()
+        if env_raw not in {"", "auto"}:
+            try:
+                env_val = int(env_raw)
+            except ValueError:
+                env_val = 0
+            if env_val >= 1:
+                chosen = env_val
+            else:
+                chosen = int(detect_cpu_topology()["recommended_workers"])
+        else:
+            chosen = int(detect_cpu_topology()["recommended_workers"])
+        if n_tasks is not None and n_tasks >= 1:
+            return max(1, min(chosen, int(n_tasks)))
+        return max(1, chosen)
+
+    return 1  # pragma: no cover - defensive
+
+
+def apply_worker_blas_guard() -> dict[str, str]:
+    """Clamp BLAS/OpenMP thread pools to 1 inside multiprocessing workers."""
+
+    applied: dict[str, str] = {}
+    for key in _BLAS_THREAD_ENV_KEYS:
+        os.environ[key] = "1"
+        applied[key] = "1"
+    try:
+        import threadpoolctl  # type: ignore[import-not-found]
+
+        threadpoolctl.threadpool_limits(limits=1)
+    except Exception:
+        pass
+    return applied
+
+
+def worker_process_initializer(
+    compute_backend: str | None = None,
+    gpu_device: str | None = None,
+) -> None:
+    """Top-level Windows spawn-safe initializer for ``ProcessPoolExecutor`` pools."""
+
+    apply_worker_blas_guard()
+    if compute_backend is not None:
+        os.environ[ENV_COMPUTE_BACKEND] = str(compute_backend)
+    if gpu_device is not None:
+        os.environ[ENV_GPU_DEVICE] = str(gpu_device)
+
+
+def _probe_cupy() -> tuple[bool, bool, str | None, str | None, tuple[GPUDeviceInfo, ...]]:
+    try:
+        import cupy as cp  # type: ignore[import-not-found]
+    except Exception as exc:
+        return False, False, None, f"{type(exc).__name__}: {exc}", ()
+
+    version = str(getattr(cp, "__version__", "unknown"))
+    try:
+        if not cp.cuda.is_available():
+            return True, False, version, "CUDA runtime unavailable", ()
+        count = int(cp.cuda.runtime.getDeviceCount())
+    except Exception as exc:
+        return True, False, version, f"{type(exc).__name__}: {exc}", ()
+
+    devices: list[GPUDeviceInfo] = []
+    usable = False
+    smoke_err: str | None = None
+    for idx in range(count):
+        try:
+            props = cp.cuda.runtime.getDeviceProperties(idx)
+            raw_name = props.get("name", f"CUDA:{idx}")
+            name = raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, bytes) else str(raw_name)
+            major = int(props.get("major", 0))
+            minor = int(props.get("minor", 0))
+            cu = int(props.get("multiProcessorCount", 0))
+            mem_mb = int(props.get("totalGlobalMem", 0)) // (1024 * 1024)
+            is_disc, is_igpu, is_nv = classify_gpu_device(
+                name, vendor="NVIDIA Corporation", platform_name="CUDA", compute_units=cu
+            )
+            devices.append(
+                GPUDeviceInfo(
+                    backend="cupy",
+                    name=name,
+                    vendor="NVIDIA Corporation",
+                    platform_name="CUDA",
+                    platform_index=0,
+                    device_index=idx,
+                    compute_units=cu,
+                    memory_mb=mem_mb,
+                    fp64=True,
+                    device_type="GPU",
+                    is_discrete=is_disc,
+                    is_integrated=is_igpu,
+                    is_nvidia=is_nv,
+                    compute_capability=(major, minor),
+                )
+            )
+        except Exception as exc:
+            smoke_err = f"{type(exc).__name__}: {exc}"
+
+    if devices:
+        best = select_gpu_device(devices, "auto") or devices[0]
+        try:
+            with cp.cuda.Device(best.device_index):
+                probe = cp.hypot(
+                    cp.asarray([3.0], dtype=cp.float64),
+                    cp.asarray([4.0], dtype=cp.float64),
+                )
+                val = float(cp.asnumpy(probe)[0])
+                if math.isfinite(val) and abs(val - 5.0) < 1e-12:
+                    usable = True
+                else:
+                    smoke_err = f"unexpected CuPy smoke-test result: {val!r}"
+        except Exception as exc:
+            smoke_err = f"CuPy kernel smoke-test failed: {type(exc).__name__}: {exc}"
+
+    return True, usable, version, smoke_err, tuple(rank_gpu_devices(devices))
+
+
+def _probe_torch() -> tuple[
+    bool,
+    bool,
+    bool,
+    str | None,
+    str | None,
+    tuple[str, ...],
+    str | None,
+    tuple[GPUDeviceInfo, ...],
+]:
+    try:
+        import torch  # type: ignore[import-not-found]
+    except Exception as exc:
+        return False, False, False, None, None, (), f"{type(exc).__name__}: {exc}", ()
+
+    version = str(getattr(torch, "__version__", "unknown"))
+    cuda_ver = getattr(getattr(torch, "version", None), "cuda", None)
+    cuda_ver_str = None if cuda_ver is None else str(cuda_ver)
+    try:
+        arch_list = tuple(str(a) for a in torch.cuda.get_arch_list()) if hasattr(torch.cuda, "get_arch_list") else ()
+    except Exception:
+        arch_list = ()
+
+    try:
+        cuda_avail = bool(torch.cuda.is_available())
+    except Exception as exc:
+        return True, False, False, version, cuda_ver_str, arch_list, f"{type(exc).__name__}: {exc}", ()
+
+    if not cuda_avail:
+        reason = "PyTorch built without CUDA" if cuda_ver is None else "torch.cuda.is_available() is False"
+        return True, False, False, version, cuda_ver_str, arch_list, reason, ()
+
+    devices: list[GPUDeviceInfo] = []
+    usable = False
+    smoke_err: str | None = None
+    try:
+        count = int(torch.cuda.device_count())
+    except Exception as exc:
+        return True, True, False, version, cuda_ver_str, arch_list, f"{type(exc).__name__}: {exc}", ()
+
+    for idx in range(count):
+        try:
+            props = torch.cuda.get_device_properties(idx)
+            name = str(getattr(props, "name", f"CUDA:{idx}"))
+            major = int(getattr(props, "major", 0))
+            minor = int(getattr(props, "minor", 0))
+            cu = int(getattr(props, "multi_processor_count", 0))
+            mem_mb = int(getattr(props, "total_memory", 0)) // (1024 * 1024)
+            is_disc, is_igpu, is_nv = classify_gpu_device(
+                name, vendor="NVIDIA Corporation", platform_name="CUDA", compute_units=cu
+            )
+            devices.append(
+                GPUDeviceInfo(
+                    backend="torch_cuda",
+                    name=name,
+                    vendor="NVIDIA Corporation",
+                    platform_name="PyTorch CUDA",
+                    platform_index=0,
+                    device_index=idx,
+                    compute_units=cu,
+                    memory_mb=mem_mb,
+                    fp64=True,
+                    device_type="GPU",
+                    is_discrete=is_disc,
+                    is_integrated=is_igpu,
+                    is_nvidia=is_nv,
+                    compute_capability=(major, minor),
+                )
+            )
+        except Exception as exc:
+            smoke_err = f"{type(exc).__name__}: {exc}"
+
+    if devices:
+        best = select_gpu_device(devices, "auto") or devices[0]
+        try:
+            # Live runtime smoke test catches sm_120 / Blackwell arch mismatch cleanly!
+            dev = torch.device(f"cuda:{best.device_index}")
+            a = torch.tensor([3.0], dtype=torch.float64, device=dev)
+            b = torch.tensor([4.0], dtype=torch.float64, device=dev)
+            val = float(torch.hypot(a, b).cpu().item())
+            if math.isfinite(val) and abs(val - 5.0) < 1e-12:
+                usable = True
+            else:
+                smoke_err = f"unexpected torch.cuda smoke-test result: {val!r}"
+        except Exception as exc:
+            smoke_err = f"torch.cuda kernel smoke-test failed (arch mismatch or driver error): {type(exc).__name__}: {exc}"
+
+    return True, True, usable, version, cuda_ver_str, arch_list, smoke_err, tuple(rank_gpu_devices(devices))
+
+
+def _probe_opencl() -> tuple[
+    bool,
+    str | None,
+    str | None,
+    tuple[GPUDeviceInfo, ...],
+    GPUDeviceInfo | None,
+    tuple[GPUDeviceInfo, ...],
+]:
+    try:
+        import pyopencl as cl  # type: ignore[import-not-found]
+    except Exception as exc:
+        return False, None, f"{type(exc).__name__}: {exc}", (), None, ()
+
+    version = str(getattr(cl, "VERSION_TEXT", getattr(cl, "__version__", "unknown")))
+    devices: list[GPUDeviceInfo] = []
+    try:
+        platforms = cl.get_platforms()
+    except Exception as exc:
+        return True, version, f"{type(exc).__name__}: {exc}", (), None, ()
+
+    for p_idx, plat in enumerate(platforms):
+        plat_name = str(getattr(plat, "name", "") or "").strip()
+        try:
+            plat_devs = plat.get_devices()
+        except Exception:
+            continue
+        for d_idx, dev in enumerate(plat_devs):
+            try:
+                name = str(getattr(dev, "name", "") or "").strip()
+                vendor = str(getattr(dev, "vendor", "") or "").strip()
+                cu = int(getattr(dev, "max_compute_units", 0) or 0)
+                mem_mb = int(getattr(dev, "global_mem_size", 0) or 0) // (1024 * 1024)
+                exts = str(getattr(dev, "extensions", "") or "")
+                fp64 = "cl_khr_fp64" in exts
+                raw_type = getattr(dev, "type", 0)
+                if raw_type & cl.device_type.GPU:
+                    dtype = "GPU"
+                elif raw_type & cl.device_type.CPU:
+                    dtype = "CPU"
+                elif raw_type & cl.device_type.ACCELERATOR:
+                    dtype = "ACCELERATOR"
+                else:
+                    dtype = "OTHER"
+                driver = str(getattr(dev, "driver_version", "") or "").strip()
+                is_disc, is_igpu, is_nv = classify_gpu_device(
+                    name,
+                    vendor=vendor,
+                    platform_name=plat_name,
+                    compute_units=cu,
+                    device_type=dtype,
+                )
+                devices.append(
+                    GPUDeviceInfo(
+                        backend="opencl",
+                        name=name,
+                        vendor=vendor,
+                        platform_name=plat_name,
+                        platform_index=p_idx,
+                        device_index=d_idx,
+                        compute_units=cu,
+                        memory_mb=mem_mb,
+                        fp64=fp64,
+                        device_type=dtype,
+                        is_discrete=is_disc,
+                        is_integrated=is_igpu,
+                        is_nvidia=is_nv,
+                        driver_version=driver,
+                    )
+                )
+            except Exception:
+                continue
+
+    ranked = tuple(rank_gpu_devices(devices))
+    selected = select_gpu_device(ranked, "auto", allow_integrated_auto=False)
+    rejected_igpus = tuple(d for d in ranked if d.is_integrated)
+    err = None if ranked else "no OpenCL devices found"
+    return True, version, err, ranked, selected, rejected_igpus
+
+
+def _probe_pyfai(opencl_selected: GPUDeviceInfo | None) -> tuple[bool, str | None, bool]:
+    try:
+        import pyFAI  # type: ignore[import-not-found]
+    except Exception:
+        return False, None, False
+    ver = str(getattr(pyFAI, "version", getattr(pyFAI, "__version__", "unknown")))
+    pyfai_ocl = False
+    if opencl_selected is not None:
+        try:
+            from pyFAI.opencl import ocl as pyfai_ocl_mgr  # type: ignore[import-not-found]
+
+            pyfai_ocl = bool(
+                pyfai_ocl_mgr is not None and getattr(pyfai_ocl_mgr, "platforms", None)
+            )
+        except Exception:
+            try:
+                import pyFAI.integrator.azimuthal  # noqa: F401  # type: ignore[import-not-found]
+                from pyFAI.method_registry import IntegrationMethod  # type: ignore[import-not-found]
+
+                pyfai_ocl = bool(IntegrationMethod.select_method(dim=1, impl="opencl"))
+            except Exception:
+                pyfai_ocl = False
+    return True, ver, pyfai_ocl
+
+
+def detect_compute_capabilities(*, force_refresh: bool = False) -> ComputeCapabilities:
+    """Probe CPU cores, CUDA (CuPy/PyTorch), PyOpenCL, and pyFAI OpenCL readiness.
+
+    Results are cached in-process and thread-safe.  Pass ``force_refresh=True``
+    to re-probe hardware/drivers.
+    """
+
+    global _CACHED_CAPABILITIES
+    with _CAPABILITY_LOCK:
+        if _CACHED_CAPABILITIES is not None and not force_refresh:
+            return _CACHED_CAPABILITIES
+
+        cpu = detect_cpu_topology()
+        cupy_avail, cupy_usable, cupy_ver, cupy_err, cupy_devs = _probe_cupy()
+        (
+            torch_avail,
+            torch_cuda_avail,
+            torch_cuda_usable,
+            torch_ver,
+            torch_cuda_ver,
+            torch_arches,
+            torch_err,
+            torch_devs,
+        ) = _probe_torch()
+        ocl_avail, ocl_ver, ocl_err, ocl_devs, ocl_sel, rejected_igpus = _probe_opencl()
+        pyfai_avail, pyfai_ver, pyfai_ocl = _probe_pyfai(ocl_sel)
+
+        if cupy_usable and select_gpu_device(cupy_devs, "auto") is not None:
+            preferred = "cupy"
+        elif torch_cuda_usable and select_gpu_device(torch_devs, "auto") is not None:
+            preferred = "torch_cuda"
+        elif ocl_sel is not None:
+            preferred = "opencl"
+        else:
+            preferred = "cpu"
+
+        notes: list[str] = []
+        blackwell_ready = False
+        if ocl_sel is not None and ocl_sel.is_nvidia:
+            blackwell_ready = True
+            notes.append(
+                f"PyOpenCL NVIDIA driver JIT active ({ocl_sel.name}, driver {ocl_sel.driver_version or 'unknown'}): "
+                "day-1 compatible with RTX 5060 Ti (sm_120) without binary arch rebuild."
+            )
+        if cupy_usable:
+            blackwell_ready = True
+            notes.append(f"CuPy {cupy_ver} CUDA runtime smoke-test passed.")
+        if any("120" in a or "12.0" in a for a in torch_arches):
+            blackwell_ready = True
+            notes.append(f"PyTorch {torch_ver} includes sm_120/Blackwell kernels.")
+        elif torch_avail and not torch_cuda_avail:
+            notes.append(
+                f"PyTorch {torch_ver} is CPU-only; install cu128+ wheel for native RTX 5060 Ti torch.cuda "
+                "(PyOpenCL GPU acceleration remains active automatically)."
+            )
+        elif torch_cuda_avail and not torch_cuda_usable:
+            notes.append(
+                f"PyTorch CUDA {torch_cuda_ver} failed kernel smoke-test (likely sm_120 arch mismatch); "
+                "falling back cleanly to PyOpenCL/CPU."
+            )
+        if not blackwell_ready:
+            notes.append(
+                "No discrete NVIDIA GPU backend active; install pyopencl (or CuPy / PyTorch cu128+) "
+                "for RTX 5060 Ti acceleration."
+            )
+
+        caps = ComputeCapabilities(
+            physical_cores=cpu["physical_cores"],
+            logical_cores=cpu["logical_cores"],
+            cpu_model=cpu["cpu_model"],
+            recommended_workers=cpu["recommended_workers"],
+            cupy_available=cupy_avail,
+            cupy_usable=cupy_usable,
+            cupy_version=cupy_ver,
+            cupy_error=cupy_err,
+            cupy_devices=cupy_devs,
+            torch_available=torch_avail,
+            torch_cuda_available=torch_cuda_avail,
+            torch_cuda_usable=torch_cuda_usable,
+            torch_version=torch_ver,
+            torch_cuda_version=torch_cuda_ver,
+            torch_arch_list=torch_arches,
+            torch_error=torch_err,
+            torch_devices=torch_devs,
+            pyopencl_available=ocl_avail,
+            pyopencl_version=ocl_ver,
+            pyopencl_error=ocl_err,
+            opencl_devices=ocl_devs,
+            selected_opencl_device=ocl_sel,
+            rejected_igpu_devices=rejected_igpus,
+            pyfai_available=pyfai_avail,
+            pyfai_version=pyfai_ver,
+            pyfai_opencl_available=pyfai_ocl,
+            preferred_backend=preferred,
+            blackwell_sm120_ready=blackwell_ready,
+            blackwell_readiness_notes=tuple(notes),
+        )
+        _CACHED_CAPABILITIES = caps
+        return caps
+
+
+def reset_compute_cache() -> None:
+    """Clear cached capability probe and OpenCL runtime handles (useful in tests)."""
+
+    global _CACHED_CAPABILITIES
+    with _CAPABILITY_LOCK:
+        _CACHED_CAPABILITIES = None
+    with _OCL_RUNTIME_LOCK:
+        _OCL_RUNTIMES.clear()
+
+
+@contextmanager
+def use_compute_policy(
+    *,
+    backend: str | None = None,
+    device: str | None = None,
+    propagate_env: bool = True,
+) -> Iterator[ComputePolicy]:
+    """Temporarily override compute backend/device for the current thread (and child env)."""
+
+    prev_backend = getattr(_THREAD_POLICY, "backend", None)
+    prev_device = getattr(_THREAD_POLICY, "device", None)
+    prev_env_backend = os.environ.get(ENV_COMPUTE_BACKEND)
+    prev_env_device = os.environ.get(ENV_GPU_DEVICE)
+
+    norm_backend = None if backend is None else normalize_compute_backend(backend)
+    norm_device = None if device is None else str(device).strip()
+
+    try:
+        if norm_backend is not None:
+            _THREAD_POLICY.backend = norm_backend
+            if propagate_env:
+                os.environ[ENV_COMPUTE_BACKEND] = norm_backend
+        if norm_device is not None:
+            _THREAD_POLICY.device = norm_device
+            if propagate_env:
+                os.environ[ENV_GPU_DEVICE] = norm_device
+        yield resolve_compute_policy(backend=norm_backend, device=norm_device)
+    finally:
+        _THREAD_POLICY.backend = prev_backend
+        _THREAD_POLICY.device = prev_device
+        if propagate_env:
+            if prev_env_backend is None:
+                os.environ.pop(ENV_COMPUTE_BACKEND, None)
+            else:
+                os.environ[ENV_COMPUTE_BACKEND] = prev_env_backend
+            if prev_env_device is None:
+                os.environ.pop(ENV_GPU_DEVICE, None)
+            else:
+                os.environ[ENV_GPU_DEVICE] = prev_env_device
+
+
+def _resolve_min_pixels(min_pixels: int | None, env: Mapping[str, str]) -> int:
+    if min_pixels is not None:
+        return max(0, int(min_pixels))
+    raw = str(env.get(ENV_GPU_MIN_PIXELS, "") or "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_GPU_MIN_PIXELS
+
+
+def resolve_compute_policy(
+    backend: str | None = None,
+    device: str | None = None,
+    workers: int | str | None = "auto",
+    *,
+    min_pixels: int | None = None,
+    env: Mapping[str, str] | None = None,
+    capabilities: ComputeCapabilities | None = None,
+) -> ComputePolicy:
+    """Resolve effective backend, device, workers, and GPU offload threshold."""
+
+    source_env = os.environ if env is None else env
+    raw_backend = (
+        backend
+        if backend is not None
+        else getattr(_THREAD_POLICY, "backend", None)
+        or source_env.get(ENV_COMPUTE_BACKEND, "auto")
+    )
+    req_backend = normalize_compute_backend(raw_backend)
+
+    raw_device = (
+        device
+        if device is not None
+        else getattr(_THREAD_POLICY, "device", None)
+        or source_env.get(ENV_GPU_DEVICE, "auto")
+    )
+    dev_spec = "auto" if raw_device is None or not str(raw_device).strip() else str(raw_device).strip()
+    eff_workers = resolve_workers(workers, env=source_env)
+    eff_min_pixels = _resolve_min_pixels(min_pixels, source_env)
+
+    if req_backend == "cpu":
+        return ComputePolicy(
+            requested_backend="cpu",
+            effective_backend="cpu",
+            device_spec=dev_spec,
+            selected_device=None,
+            workers=eff_workers,
+            min_pixels=eff_min_pixels,
+            fallback_reason=None,
+        )
+
+    caps = capabilities if capabilities is not None else detect_compute_capabilities()
+
+    def _try_cupy() -> GPUDeviceInfo | None:
+        if not caps.cupy_usable:
+            return None
+        return select_gpu_device(caps.cupy_devices, dev_spec)
+
+    def _try_torch() -> GPUDeviceInfo | None:
+        if not caps.torch_cuda_usable:
+            return None
+        return select_gpu_device(caps.torch_devices, dev_spec)
+
+    def _try_opencl() -> GPUDeviceInfo | None:
+        if not caps.pyopencl_available or not caps.opencl_devices:
+            return None
+        return select_gpu_device(caps.opencl_devices, dev_spec, allow_integrated_auto=False)
+
+    order: tuple[str, ...]
+    if req_backend in {"auto", "gpu"}:
+        order = ("cupy", "torch_cuda", "opencl")
+    elif req_backend == "cuda":
+        order = ("cupy", "torch_cuda")
+    elif req_backend == "opencl":
+        order = ("opencl",)
+    else:  # pragma: no cover - defensive
+        order = ()
+
+    for candidate in order:
+        chosen = (
+            _try_cupy()
+            if candidate == "cupy"
+            else _try_torch()
+            if candidate == "torch_cuda"
+            else _try_opencl()
+        )
+        if chosen is not None:
+            return ComputePolicy(
+                requested_backend=req_backend,
+                effective_backend=candidate,
+                device_spec=dev_spec,
+                selected_device=chosen,
+                workers=eff_workers,
+                min_pixels=eff_min_pixels,
+                fallback_reason=None,
+            )
+
+    reason = (
+        f"no compatible discrete GPU available for backend={req_backend!r}, "
+        f"device={dev_spec!r}; falling back to NumPy CPU"
+    )
+    return ComputePolicy(
+        requested_backend=req_backend,
+        effective_backend="cpu",
+        device_spec=dev_spec,
+        selected_device=None,
+        workers=eff_workers,
+        min_pixels=eff_min_pixels,
+        fallback_reason=reason,
+    )
+
+
+# ---------------------------------------------------------------------------
+# PyOpenCL cached runtime & custom FP64/FP32 2D SAXS compute kernels
+# ---------------------------------------------------------------------------
+
+_OPENCL_KERNEL_FP64 = r"""
+#pragma OPENCL EXTENSION cl_khr_fp64 : enable
+#pragma OPENCL EXTENSION cl_khr_int64_base_atomics : enable
+
+inline void atomic_add_f64_global(__global double *addr, double val) {
+    union { ulong u; double d; } old_v, new_v;
+    __global ulong *uaddr = (__global ulong *)addr;
+    old_v.u = *uaddr;
+    do {
+        new_v.d = old_v.d + val;
+        ulong prev = atom_cmpxchg(uaddr, old_v.u, new_v.u);
+        if (prev == old_v.u) break;
+        old_v.u = prev;
+    } while (1);
+}
+
+inline void atomic_add_f64_local(__local double *addr, double val) {
+    union { ulong u; double d; } old_v, new_v;
+    __local ulong *uaddr = (__local ulong *)addr;
+    old_v.u = *uaddr;
+    do {
+        new_v.d = old_v.d + val;
+        ulong prev = atom_cmpxchg(uaddr, old_v.u, new_v.u);
+        if (prev == old_v.u) break;
+        old_v.u = prev;
+    } while (1);
+}
+
+__kernel void bin_sector_local_f64(
+    __global const double *image,
+    __global const double *qx,
+    __global const double *qy,
+    __global const uchar *usable,
+    __global const double *edges,
+    const ulong n_pixels,
+    const double q_min,
+    const double q_max,
+    const double center_deg,
+    const double half_width_deg,
+    const int n_q,
+    __global ulong *geom_counts,
+    __global ulong *counts,
+    __global double *sums,
+    __global uint *flags_out,
+    __local ulong *l_geom,
+    __local ulong *l_cnt,
+    __local double *l_sum
+) {
+    const uint lid = get_local_id(0);
+    const uint lsz = get_local_size(0);
+    const ulong gid = get_global_id(0);
+    const ulong gsz = get_global_size(0);
+
+    for (int b = (int)lid; b < n_q; b += (int)lsz) {
+        l_geom[b] = 0UL;
+        l_cnt[b] = 0UL;
+        l_sum[b] = 0.0;
+    }
+    __local uint l_flags;
+    if (lid == 0) l_flags = 0U;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const double inv_span = (double)n_q / fmax(q_max - q_min, 1e-30);
+    const double rad2deg = 57.2957795130823208768;
+    uint my_flags = 0U;
+
+    for (ulong i = gid; i < n_pixels; i += gsz) {
+        double vx = qx[i];
+        double vy = qy[i];
+        if (!isfinite(vx) || !isfinite(vy)) continue;
+        double qr = hypot(vx, vy);
+        if (!isfinite(qr)) continue;
+        if (qr == 0.0) {
+            if (q_min <= 0.0 && 0.0 <= q_max) my_flags |= 1U;
+            continue;
+        }
+        if (qr < q_min || qr > q_max) continue;
+        double ang = fmod(atan2(vy, vx) * rad2deg, 360.0);
+        if (ang < 0.0) ang += 360.0;
+        double diff = fmod(ang - center_deg + 180.0, 360.0);
+        if (diff < 0.0) diff += 360.0;
+        diff -= 180.0;
+        if (fabs(diff) > half_width_deg) continue;
+
+        int bin = (int)floor((qr - q_min) * inv_span);
+        if (bin < 0) bin = 0;
+        if (bin >= n_q) bin = n_q - 1;
+        while (bin + 1 < n_q && qr >= edges[bin + 1]) bin++;
+        while (bin > 0 && qr < edges[bin]) bin--;
+        atom_inc(&l_geom[bin]);
+
+        uchar u = usable[i];
+        double val = image[i];
+        if (!u) my_flags |= 2U;
+        if (!isfinite(val)) my_flags |= 4U;
+        if (u && isfinite(val)) {
+            my_flags |= 8U;
+            atom_inc(&l_cnt[bin]);
+            atomic_add_f64_local(&l_sum[bin], val);
+        }
+    }
+    if (my_flags) atomic_or(&l_flags, my_flags);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int b = (int)lid; b < n_q; b += (int)lsz) {
+        ulong gc = l_geom[b];
+        if (gc) atom_add(&geom_counts[b], gc);
+        ulong c = l_cnt[b];
+        if (c) {
+            atom_add(&counts[b], c);
+            atomic_add_f64_global(&sums[b], l_sum[b]);
+        }
+    }
+    if (lid == 0 && l_flags) atomic_or(flags_out, l_flags);
+}
+
+__kernel void bin_sector_global_f64(
+    __global const double *image,
+    __global const double *qx,
+    __global const double *qy,
+    __global const uchar *usable,
+    __global const double *edges,
+    const ulong n_pixels,
+    const double q_min,
+    const double q_max,
+    const double center_deg,
+    const double half_width_deg,
+    const int n_q,
+    __global ulong *geom_counts,
+    __global ulong *counts,
+    __global double *sums,
+    __global uint *flags_out
+) {
+    const ulong gid = get_global_id(0);
+    const ulong gsz = get_global_size(0);
+    const double inv_span = (double)n_q / fmax(q_max - q_min, 1e-30);
+    const double rad2deg = 57.2957795130823208768;
+    uint my_flags = 0U;
+
+    for (ulong i = gid; i < n_pixels; i += gsz) {
+        double vx = qx[i];
+        double vy = qy[i];
+        if (!isfinite(vx) || !isfinite(vy)) continue;
+        double qr = hypot(vx, vy);
+        if (!isfinite(qr)) continue;
+        if (qr == 0.0) {
+            if (q_min <= 0.0 && 0.0 <= q_max) my_flags |= 1U;
+            continue;
+        }
+        if (qr < q_min || qr > q_max) continue;
+        double ang = fmod(atan2(vy, vx) * rad2deg, 360.0);
+        if (ang < 0.0) ang += 360.0;
+        double diff = fmod(ang - center_deg + 180.0, 360.0);
+        if (diff < 0.0) diff += 360.0;
+        diff -= 180.0;
+        if (fabs(diff) > half_width_deg) continue;
+
+        int bin = (int)floor((qr - q_min) * inv_span);
+        if (bin < 0) bin = 0;
+        if (bin >= n_q) bin = n_q - 1;
+        while (bin + 1 < n_q && qr >= edges[bin + 1]) bin++;
+        while (bin > 0 && qr < edges[bin]) bin--;
+        atom_inc(&geom_counts[bin]);
+
+        uchar u = usable[i];
+        double val = image[i];
+        if (!u) my_flags |= 2U;
+        if (!isfinite(val)) my_flags |= 4U;
+        if (u && isfinite(val)) {
+            my_flags |= 8U;
+            atom_inc(&counts[bin]);
+            atomic_add_f64_global(&sums[bin], val);
+        }
+    }
+    if (my_flags) atomic_or(flags_out, my_flags);
+}
+
+__kernel void bin_azimuthal_local_f64(
+    __global const double *image,
+    __global const double *qx,
+    __global const double *qy,
+    __global const uchar *usable,
+    __global const double *edges,
+    const ulong n_pixels,
+    const double q_min,
+    const double q_max,
+    const int n_bins,
+    const int mode_zero_360,
+    const int exclude_zero_q,
+    const int require_finite_val_for_cand,
+    __global ulong *cand_counts,
+    __global ulong *counts,
+    __global double *sums,
+    __global ulong *quad_counts,
+    __global double *quad_sums,
+    __global uint *flags_out,
+    __local ulong *l_cand,
+    __local ulong *l_cnt,
+    __local double *l_sum
+) {
+    const uint lid = get_local_id(0);
+    const uint lsz = get_local_size(0);
+    const ulong gid = get_global_id(0);
+    const ulong gsz = get_global_size(0);
+
+    for (int b = (int)lid; b < n_bins; b += (int)lsz) {
+        l_cand[b] = 0UL;
+        l_cnt[b] = 0UL;
+        l_sum[b] = 0.0;
+    }
+    __local ulong l_qcnt[4];
+    __local double l_qsum[4];
+    __local uint l_flags;
+    if (lid < 4U) {
+        l_qcnt[lid] = 0UL;
+        l_qsum[lid] = 0.0;
+    }
+    if (lid == 0U) l_flags = 0U;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const double pi = 3.14159265358979323846;
+    const double two_pi = 6.28318530717958647693;
+    const double rad2deg = 57.2957795130823208768;
+    const double inv_step_360 = (double)n_bins / 360.0;
+    const double inv_step_rad = (double)n_bins / two_pi;
+    uint my_flags = 0U;
+
+    for (ulong i = gid; i < n_pixels; i += gsz) {
+        double vx = qx[i];
+        double vy = qy[i];
+        if (!isfinite(vx) || !isfinite(vy)) continue;
+        double qr = hypot(vx, vy);
+        if (!isfinite(qr)) continue;
+        my_flags |= 1U;
+        if (exclude_zero_q && qr <= 0.0) continue;
+        if (qr < q_min || qr > q_max) continue;
+
+        double val = image[i];
+        int val_finite = isfinite(val);
+        if (require_finite_val_for_cand && !val_finite) continue;
+
+        double phi = atan2(vy, vx);
+        if (!isfinite(phi)) continue;
+        int bin;
+        if (mode_zero_360) {
+            double ang = fmod(phi * rad2deg, 360.0);
+            if (ang < 0.0) ang += 360.0;
+            bin = (int)floor(ang * inv_step_360);
+            if (bin < 0) bin = 0;
+            if (bin >= n_bins) bin = n_bins - 1;
+        } else {
+            double ang = fmod(phi + pi, two_pi);
+            if (ang < 0.0) ang += two_pi;
+            ang -= pi;
+            bin = (int)floor((ang + pi) * inv_step_rad);
+            if (bin < 0) bin = 0;
+            if (bin >= n_bins) bin = n_bins - 1;
+            while (bin + 1 < n_bins && ang >= edges[bin + 1]) bin++;
+            while (bin > 0 && ang < edges[bin]) bin--;
+        }
+
+        atom_inc(&l_cand[bin]);
+        uchar u = usable[i];
+        if (!u) my_flags |= 2U;
+        if (!val_finite) my_flags |= 4U;
+        if (u && val_finite) {
+            atom_inc(&l_cnt[bin]);
+            atomic_add_f64_local(&l_sum[bin], val);
+            int qcode = (vx < 0.0 ? 1 : 0) | (vy < 0.0 ? 2 : 0);
+            atom_inc(&l_qcnt[qcode]);
+            atomic_add_f64_local(&l_qsum[qcode], val);
+        }
+    }
+    if (my_flags) atomic_or(&l_flags, my_flags);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int b = (int)lid; b < n_bins; b += (int)lsz) {
+        ulong cc = l_cand[b];
+        if (cc) atom_add(&cand_counts[b], cc);
+        ulong c = l_cnt[b];
+        if (c) {
+            atom_add(&counts[b], c);
+            atomic_add_f64_global(&sums[b], l_sum[b]);
+        }
+    }
+    if (lid < 4U) {
+        if (l_qcnt[lid]) {
+            atom_add(&quad_counts[lid], l_qcnt[lid]);
+            atomic_add_f64_global(&quad_sums[lid], l_qsum[lid]);
+        }
+    }
+    if (lid == 0U && l_flags) atomic_or(flags_out, l_flags);
+}
+
+__kernel void bin_polar_2d_f64(
+    __global const double *image,
+    __global const double *q_arr,
+    __global const double *angle_arr,
+    __global const uchar *valid_arr,
+    const ulong n_pixels,
+    const double q_min,
+    const double q_max,
+    const int n_q,
+    const int n_angle,
+    __global ulong *cand_counts,
+    __global ulong *counts,
+    __global double *sums
+) {
+    const ulong gid = get_global_id(0);
+    const ulong gsz = get_global_size(0);
+    const double pi = 3.14159265358979323846;
+    const double two_pi = 6.28318530717958647693;
+    const double q_span = fmax(q_max - q_min, 2.220446049250313e-16);
+
+    for (ulong i = gid; i < n_pixels; i += gsz) {
+        double qv = q_arr[i];
+        double av = angle_arr[i];
+        if (!isfinite(qv) || !isfinite(av)) continue;
+        if (qv < q_min || qv > q_max) continue;
+
+        int qi = (int)floor(((qv - q_min) / q_span) * (double)n_q);
+        if (qi < 0) qi = 0;
+        if (qi >= n_q) qi = n_q - 1;
+
+        int ai = (int)floor(((av + pi) / two_pi) * (double)n_angle);
+        if (ai < 0) ai = 0;
+        if (ai >= n_angle) ai = n_angle - 1;
+
+        int flat = qi * n_angle + ai;
+        atom_inc(&cand_counts[flat]);
+
+        uchar v = valid_arr[i];
+        double val = image[i];
+        if (v && isfinite(val)) {
+            atom_inc(&counts[flat]);
+            atomic_add_f64_global(&sums[flat], val);
+        }
+    }
+}
+
+__kernel void multi_sector_chunk_f64(
+    __global const double *q_vals,
+    __global const double *angle_deg_vals,
+    __global const double *image_vals,
+    __global const uchar *valid_vals,
+    __global const double *q_edges,
+    __global const double *sector_centers,
+    const ulong n_window,
+    const double q_min,
+    const double q_max,
+    const double half_width_tol,
+    const int n_q,
+    const int n_sectors,
+    const int n_chunks,
+    __global ulong *part_gc,
+    __global ulong *part_rc,
+    __global double *part_rs
+) {
+    const int tid = (int)get_global_id(0);
+    if (tid >= n_sectors * n_chunks) return;
+    const int s = tid / n_chunks;
+    const int c = tid % n_chunks;
+    const ulong chunk_size = (n_window + (ulong)n_chunks - 1UL) / (ulong)n_chunks;
+    const ulong start = (ulong)c * chunk_size;
+    ulong end = start + chunk_size;
+    if (end > n_window) end = n_window;
+
+    const ulong base = (ulong)tid * (ulong)n_q;
+    for (int b = 0; b < n_q; b++) {
+        part_gc[base + (ulong)b] = 0UL;
+        part_rc[base + (ulong)b] = 0UL;
+        part_rs[base + (ulong)b] = 0.0;
+    }
+
+    const double centre = sector_centers[s];
+    const double inv_q = (double)n_q / fmax(q_max - q_min, 1e-30);
+    for (ulong i = start; i < end; i++) {
+        double ang = angle_deg_vals[i];
+        double diff = fmod(ang - centre + 180.0, 360.0);
+        if (diff < 0.0) diff += 360.0;
+        diff -= 180.0;
+        if (fabs(diff) > half_width_tol) continue;
+
+        double qv = q_vals[i];
+        int qb = (int)floor((qv - q_min) * inv_q);
+        if (qb < 0) qb = 0;
+        if (qb >= n_q) qb = n_q - 1;
+        while (qb + 1 < n_q && qv >= q_edges[qb + 1]) qb++;
+        while (qb > 0 && qv < q_edges[qb]) qb--;
+
+        part_gc[base + (ulong)qb] += 1UL;
+        if (valid_vals[i]) {
+            double val = image_vals[i];
+            if (isfinite(val)) {
+                part_rc[base + (ulong)qb] += 1UL;
+                part_rs[base + (ulong)qb] += val;
+            }
+        }
+    }
+}
+
+__kernel void multi_sector_reduce_f64(
+    __global const ulong *part_gc,
+    __global const ulong *part_rc,
+    __global const double *part_rs,
+    const int n_q,
+    const int n_sectors,
+    const int n_chunks,
+    __global ulong *geom_counts,
+    __global ulong *raw_counts,
+    __global double *raw_sums
+) {
+    const int idx = (int)get_global_id(0);
+    if (idx >= n_sectors * n_q) return;
+    const int s = idx / n_q;
+    const int b = idx % n_q;
+    ulong gc = 0UL;
+    ulong rc = 0UL;
+    double rs = 0.0;
+    for (int c = 0; c < n_chunks; c++) {
+        ulong off = ((ulong)(s * n_chunks + c)) * (ulong)n_q + (ulong)b;
+        gc += part_gc[off];
+        rc += part_rc[off];
+        rs += part_rs[off];
+    }
+    geom_counts[idx] = gc;
+    raw_counts[idx] = rc;
+    raw_sums[idx] = rs;
+}
+
+__kernel void azimuthal_harmonics_f64(
+    __global const double *image,
+    __global const double *qx,
+    __global const double *qy,
+    __global const uchar *usable,
+    const ulong n_pixels,
+    const double q_min,
+    const double q_max,
+    __global ulong *out_count,
+    __global double *out_moments
+) {
+    // Accumulate 7 moments over observed pixels in [q_min, q_max]:
+    // [0]=sum(I), [1]=sum(I*cos2), [2]=sum(I*sin2),
+    // [3]=sum(I*cos4), [4]=sum(I*sin4), [5]=sum(I*cos6), [6]=sum(I*sin6)
+    const uint lid = get_local_id(0);
+    const uint lsz = get_local_size(0);
+    const ulong gid = get_global_id(0);
+    const ulong gsz = get_global_size(0);
+
+    __local ulong l_cnt[256];
+    __local double l_m0[256];
+    __local double l_m1[256];
+    __local double l_m2[256];
+    __local double l_m3[256];
+    __local double l_m4[256];
+    __local double l_m5[256];
+    __local double l_m6[256];
+
+    ulong c = 0UL;
+    double m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0, m4 = 0.0, m5 = 0.0, m6 = 0.0;
+
+    for (ulong i = gid; i < n_pixels; i += gsz) {
+        if (!usable[i]) continue;
+        double val = image[i];
+        if (!isfinite(val)) continue;
+        double vx = qx[i];
+        double vy = qy[i];
+        if (!isfinite(vx) || !isfinite(vy)) continue;
+        double qr = hypot(vx, vy);
+        if (!isfinite(qr) || qr <= 0.0 || qr < q_min || qr > q_max) continue;
+        double phi = atan2(vy, vx);
+        c += 1UL;
+        m0 += val;
+        double p2 = 2.0 * phi;
+        double p4 = 4.0 * phi;
+        double p6 = 6.0 * phi;
+        m1 += val * cos(p2);
+        m2 += val * sin(p2);
+        m3 += val * cos(p4);
+        m4 += val * sin(p4);
+        m5 += val * cos(p6);
+        m6 += val * sin(p6);
+    }
+
+    l_cnt[lid] = c;
+    l_m0[lid] = m0; l_m1[lid] = m1; l_m2[lid] = m2;
+    l_m3[lid] = m3; l_m4[lid] = m4; l_m5[lid] = m5; l_m6[lid] = m6;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint stride = lsz >> 1; stride > 0; stride >>= 1) {
+        if (lid < stride) {
+            l_cnt[lid] += l_cnt[lid + stride];
+            l_m0[lid] += l_m0[lid + stride];
+            l_m1[lid] += l_m1[lid + stride];
+            l_m2[lid] += l_m2[lid + stride];
+            l_m3[lid] += l_m3[lid + stride];
+            l_m4[lid] += l_m4[lid + stride];
+            l_m5[lid] += l_m5[lid + stride];
+            l_m6[lid] += l_m6[lid + stride];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (lid == 0U && l_cnt[0] > 0UL) {
+        atom_add(out_count, l_cnt[0]);
+        atomic_add_f64_global(&out_moments[0], l_m0[0]);
+        atomic_add_f64_global(&out_moments[1], l_m1[0]);
+        atomic_add_f64_global(&out_moments[2], l_m2[0]);
+        atomic_add_f64_global(&out_moments[3], l_m3[0]);
+        atomic_add_f64_global(&out_moments[4], l_m4[0]);
+        atomic_add_f64_global(&out_moments[5], l_m5[0]);
+        atomic_add_f64_global(&out_moments[6], l_m6[0]);
+    }
+}
+"""
+
+
+class _OpenCLRuntime:
+    """Thread-safe OpenCL context, cached compiled kernels, and immutable geometry cache."""
+
+    def __init__(self, device_info: GPUDeviceInfo) -> None:
+        import pyopencl as cl  # type: ignore[import-not-found]
+
+        self.device_info = device_info
+        plat = cl.get_platforms()[device_info.platform_index]
+        dev = plat.get_devices()[device_info.device_index]
+        self.cl = cl
+        self.device = dev
+        self.ctx = cl.Context([dev])
+        self.queue = cl.CommandQueue(self.ctx)
+        self.local_mem_bytes = int(getattr(dev, "local_mem_size", 32768) or 32768)
+        self.lock = threading.Lock()
+        self._geom_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._max_cache_entries = 8
+
+        exts = str(getattr(dev, "extensions", "") or "")
+        if "cl_khr_fp64" not in exts or "cl_khr_int64_base_atomics" not in exts:
+            raise RuntimeError(
+                f"OpenCL device {device_info.name!r} lacks cl_khr_fp64 or cl_khr_int64_base_atomics"
+            )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.program = cl.Program(self.ctx, _OPENCL_KERNEL_FP64).build()
+        self.kernels: dict[str, Any] = {
+            "bin_sector_local_f64": cl.Kernel(self.program, "bin_sector_local_f64"),
+            "bin_sector_global_f64": cl.Kernel(self.program, "bin_sector_global_f64"),
+            "bin_azimuthal_local_f64": cl.Kernel(self.program, "bin_azimuthal_local_f64"),
+            "bin_polar_2d_f64": cl.Kernel(self.program, "bin_polar_2d_f64"),
+            "multi_sector_chunk_f64": cl.Kernel(self.program, "multi_sector_chunk_f64"),
+            "multi_sector_reduce_f64": cl.Kernel(self.program, "multi_sector_reduce_f64"),
+            "azimuthal_harmonics_f64": cl.Kernel(self.program, "azimuthal_harmonics_f64"),
+        }
+
+    def get_or_upload_buffer(
+        self,
+        array: Any,
+        *,
+        cache_key: tuple[Any, ...] | None = None,
+    ) -> Any:
+        cl = self.cl
+        mf = cl.mem_flags
+        if cache_key is not None and cache_key in self._geom_cache:
+            buf = self._geom_cache.pop(cache_key)
+            self._geom_cache[cache_key] = buf
+            return buf
+        buf = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=array)
+        if cache_key is not None:
+            self._geom_cache[cache_key] = buf
+            while len(self._geom_cache) > self._max_cache_entries:
+                self._geom_cache.popitem(last=False)
+        return buf
+
+
+_OCL_RUNTIME_LOCK = threading.RLock()
+_OCL_RUNTIMES: dict[tuple[int, int], _OpenCLRuntime] = {}
+
+
+def _get_opencl_runtime(device_info: GPUDeviceInfo) -> _OpenCLRuntime:
+    key = (int(device_info.platform_index), int(device_info.device_index))
+    with _OCL_RUNTIME_LOCK:
+        rt = _OCL_RUNTIMES.get(key)
+        if rt is None:
+            rt = _OpenCLRuntime(device_info)
+            _OCL_RUNTIMES[key] = rt
+        return rt
+
+
+def _should_use_gpu(
+    n_pixels: int,
+    policy: ComputePolicy,
+    *,
+    force_gpu: bool | None = None,
+) -> bool:
+    if not policy.uses_gpu:
+        return False
+    if force_gpu is False:
+        return False
+    if force_gpu is True:
+        return True
+    return int(n_pixels) >= int(policy.min_pixels)
+
+
+# ---------------------------------------------------------------------------
+# Kernel 1: 2D Sector / Radial Binning (density2d & radial sector profiles)
+# ---------------------------------------------------------------------------
+
+def _cpu_bin_sector_profile(
+    image: Any,
+    qx: Any,
+    qy: Any,
+    *,
+    q_min: float,
+    q_max: float,
+    azimuth_center_deg: float,
+    azimuth_half_width_deg: float,
+    n_q: int,
+    usable: Any,
+    edges: Any,
+) -> dict[str, Any]:
+    import numpy as np
+
+    q_radius = np.hypot(qx, qy)
+    angle = np.mod(np.degrees(np.arctan2(qy, qx)), 360.0)
+    finite_geometry = np.isfinite(qx) & np.isfinite(qy) & np.isfinite(q_radius)
+    in_window = (q_radius >= q_min) & (q_radius <= q_max)
+    center = float(azimuth_center_deg) % 360.0
+    diff = (angle - center + 180.0) % 360.0 - 180.0
+    in_sector = np.abs(diff) <= float(azimuth_half_width_deg)
+    zero_q_in_window = bool(
+        np.any(finite_geometry & (q_radius == 0.0) & (q_min <= 0.0 <= q_max))
+    )
+    geometry = finite_geometry & (q_radius > 0.0) & in_window & in_sector
+    has_geometry = bool(np.any(geometry))
+    q_centers = 0.5 * (edges[:-1] + edges[1:])
+    if not has_geometry:
+        zeros_i = np.zeros(n_q, dtype=np.int64)
+        zeros_f = np.zeros(n_q, dtype=np.float64)
+        return {
+            "q": q_centers,
+            "geometry_counts": zeros_i,
+            "counts": zeros_i.copy(),
+            "sums": zeros_f,
+            "intensity": np.full(n_q, np.nan, dtype=np.float64),
+            "coverage": zeros_f.copy(),
+            "flags": {
+                "zero_q_in_window": zero_q_in_window,
+                "masked_in_sector": False,
+                "nonfinite_in_sector": False,
+                "has_geometry": False,
+                "has_measured": False,
+            },
+            "backend_used": "cpu",
+        }
+
+    radial_bin = np.searchsorted(edges, q_radius[geometry], side="right") - 1
+    radial_bin = np.clip(radial_bin, 0, n_q - 1)
+    geometry_counts = np.bincount(radial_bin, minlength=n_q).astype(np.int64)
+
+    selected_rows, selected_cols = np.nonzero(geometry)
+    measured_values = image[selected_rows, selected_cols]
+    usable_sel = usable[selected_rows, selected_cols]
+    finite_vals = np.isfinite(measured_values)
+    measured = usable_sel & finite_vals
+    counts = np.bincount(radial_bin[measured], minlength=n_q).astype(np.int64)
+    sums = np.bincount(
+        radial_bin[measured], weights=measured_values[measured], minlength=n_q
+    ).astype(np.float64)
+    intensity = np.full(n_q, np.nan, dtype=np.float64)
+    np.divide(sums, counts, out=intensity, where=counts > 0)
+    coverage = np.divide(
+        counts,
+        geometry_counts,
+        out=np.zeros(n_q, dtype=np.float64),
+        where=geometry_counts > 0,
+    )
+    return {
+        "q": q_centers,
+        "geometry_counts": geometry_counts,
+        "counts": counts,
+        "sums": sums,
+        "intensity": intensity,
+        "coverage": coverage,
+        "flags": {
+            "zero_q_in_window": zero_q_in_window,
+            "masked_in_sector": bool(np.any(~usable_sel)),
+            "nonfinite_in_sector": bool(np.any(~finite_vals)),
+            "has_geometry": True,
+            "has_measured": bool(np.any(measured)),
+        },
+        "backend_used": "cpu",
+    }
+
+
+def gpu_bin_sector_profile(
+    image: Any,
+    qx: Any,
+    qy: Any,
+    *,
+    q_min: float,
+    q_max: float,
+    azimuth_center_deg: float = 0.0,
+    azimuth_half_width_deg: float = 18.0,
+    n_q: int = 120,
+    valid_mask: Any = None,
+    q_edges: Any = None,
+    backend: str | None = None,
+    device: str | None = None,
+    min_pixels: int | None = None,
+    force_gpu: bool | None = None,
+    geometry_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Bin 2D SAXS image pixels into radial q bins inside one angular sector.
+
+    Dispatches across ``cupy`` -> ``torch_cuda`` -> ``opencl`` -> ``cpu`` (NumPy)
+    with float64 accumulation and graceful fallback.
+    """
+
+    import numpy as np
+
+    img = np.ascontiguousarray(image, dtype=np.float64)
+    qx_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qx, dtype=np.float64), img.shape))
+    qy_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qy, dtype=np.float64), img.shape))
+    if valid_mask is None:
+        usable = np.ones(img.shape, dtype=bool)
+    else:
+        usable = np.ascontiguousarray(np.broadcast_to(np.asarray(valid_mask, dtype=bool), img.shape))
+    n_q_int = int(n_q)
+    edges = (
+        np.linspace(float(q_min), float(q_max), n_q_int + 1, dtype=np.float64)
+        if q_edges is None
+        else np.ascontiguousarray(q_edges, dtype=np.float64)
+    )
+    q_centers = 0.5 * (edges[:-1] + edges[1:])
+
+    policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
+    if not _should_use_gpu(img.size, policy, force_gpu=force_gpu):
+        return _cpu_bin_sector_profile(
+            img,
+            qx_arr,
+            qy_arr,
+            q_min=float(q_min),
+            q_max=float(q_max),
+            azimuth_center_deg=float(azimuth_center_deg),
+            azimuth_half_width_deg=float(azimuth_half_width_deg),
+            n_q=n_q_int,
+            usable=usable,
+            edges=edges,
+        )
+
+    center = float(azimuth_center_deg) % 360.0
+    half_w = float(azimuth_half_width_deg)
+
+    if policy.effective_backend == "cupy" and policy.selected_device is not None:
+        try:
+            import cupy as cp  # type: ignore[import-not-found]
+
+            with cp.cuda.Device(policy.selected_device.device_index):
+                d_img = cp.asarray(img)
+                d_qx = cp.asarray(qx_arr)
+                d_qy = cp.asarray(qy_arr)
+                d_u = cp.asarray(usable)
+                d_edges = cp.asarray(edges)
+                d_qr = cp.hypot(d_qx, d_qy)
+                d_ang = cp.mod(cp.degrees(cp.arctan2(d_qy, d_qx)), 360.0)
+                finite_g = cp.isfinite(d_qx) & cp.isfinite(d_qy) & cp.isfinite(d_qr)
+                zero_q = bool(cp.any(finite_g & (d_qr == 0.0) & (q_min <= 0.0 <= q_max)).item())
+                diff = cp.mod(d_ang - center + 180.0, 360.0) - 180.0
+                geom = finite_g & (d_qr > 0.0) & (d_qr >= q_min) & (d_qr <= q_max) & (cp.abs(diff) <= half_w)
+                has_geom = bool(cp.any(geom).item())
+                if not has_geom:
+                    zeros_i = np.zeros(n_q_int, dtype=np.int64)
+                    zeros_f = np.zeros(n_q_int, dtype=np.float64)
+                    return {
+                        "q": q_centers,
+                        "geometry_counts": zeros_i,
+                        "counts": zeros_i.copy(),
+                        "sums": zeros_f,
+                        "intensity": np.full(n_q_int, np.nan, dtype=np.float64),
+                        "coverage": zeros_f.copy(),
+                        "flags": {
+                            "zero_q_in_window": zero_q,
+                            "masked_in_sector": False,
+                            "nonfinite_in_sector": False,
+                            "has_geometry": False,
+                            "has_measured": False,
+                        },
+                        "backend_used": "cupy",
+                    }
+                rb = cp.clip(cp.searchsorted(d_edges, d_qr[geom], side="right") - 1, 0, n_q_int - 1)
+                geom_cnt = cp.asnumpy(cp.bincount(rb, minlength=n_q_int)).astype(np.int64)
+                vals = d_img[geom]
+                u_sel = d_u[geom]
+                f_sel = cp.isfinite(vals)
+                meas = u_sel & f_sel
+                cnt = cp.asnumpy(cp.bincount(rb[meas], minlength=n_q_int)).astype(np.int64)
+                sums = cp.asnumpy(cp.bincount(rb[meas], weights=vals[meas], minlength=n_q_int)).astype(np.float64)
+                intensity = np.full(n_q_int, np.nan, dtype=np.float64)
+                np.divide(sums, cnt, out=intensity, where=cnt > 0)
+                coverage = np.divide(cnt, geom_cnt, out=np.zeros(n_q_int, dtype=np.float64), where=geom_cnt > 0)
+                return {
+                    "q": q_centers,
+                    "geometry_counts": geom_cnt,
+                    "counts": cnt,
+                    "sums": sums,
+                    "intensity": intensity,
+                    "coverage": coverage,
+                    "flags": {
+                        "zero_q_in_window": zero_q,
+                        "masked_in_sector": bool(cp.any(~u_sel).item()),
+                        "nonfinite_in_sector": bool(cp.any(~f_sel).item()),
+                        "has_geometry": True,
+                        "has_measured": bool(cp.any(meas).item()),
+                    },
+                    "backend_used": "cupy",
+                }
+        except Exception:
+            pass
+
+    if policy.effective_backend == "torch_cuda" and policy.selected_device is not None:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            dev = torch.device(f"cuda:{policy.selected_device.device_index}")
+            t_img = torch.as_tensor(img, dtype=torch.float64, device=dev)
+            t_qx = torch.as_tensor(qx_arr, dtype=torch.float64, device=dev)
+            t_qy = torch.as_tensor(qy_arr, dtype=torch.float64, device=dev)
+            t_u = torch.as_tensor(usable, dtype=torch.bool, device=dev)
+            t_edges = torch.as_tensor(edges, dtype=torch.float64, device=dev)
+            t_qr = torch.hypot(t_qx, t_qy)
+            t_ang = torch.remainder(torch.rad2deg(torch.atan2(t_qy, t_qx)), 360.0)
+            finite_g = torch.isfinite(t_qx) & torch.isfinite(t_qy) & torch.isfinite(t_qr)
+            zero_q = bool((finite_g & (t_qr == 0.0) & (q_min <= 0.0 <= q_max)).any().item())
+            diff = torch.remainder(t_ang - center + 180.0, 360.0) - 180.0
+            geom = finite_g & (t_qr > 0.0) & (t_qr >= q_min) & (t_qr <= q_max) & (torch.abs(diff) <= half_w)
+            has_geom = bool(geom.any().item())
+            if not has_geom:
+                zeros_i = np.zeros(n_q_int, dtype=np.int64)
+                zeros_f = np.zeros(n_q_int, dtype=np.float64)
+                return {
+                    "q": q_centers,
+                    "geometry_counts": zeros_i,
+                    "counts": zeros_i.copy(),
+                    "sums": zeros_f,
+                    "intensity": np.full(n_q_int, np.nan, dtype=np.float64),
+                    "coverage": zeros_f.copy(),
+                    "flags": {
+                        "zero_q_in_window": zero_q,
+                        "masked_in_sector": False,
+                        "nonfinite_in_sector": False,
+                        "has_geometry": False,
+                        "has_measured": False,
+                    },
+                    "backend_used": "torch_cuda",
+                }
+            rb = torch.clamp(torch.searchsorted(t_edges, t_qr[geom], right=True) - 1, 0, n_q_int - 1)
+            geom_cnt = torch.bincount(rb, minlength=n_q_int).cpu().numpy().astype(np.int64)
+            vals = t_img[geom]
+            u_sel = t_u[geom]
+            f_sel = torch.isfinite(vals)
+            meas = u_sel & f_sel
+            rb_m = rb[meas]
+            cnt = torch.bincount(rb_m, minlength=n_q_int).cpu().numpy().astype(np.int64)
+            sums = torch.bincount(rb_m, weights=vals[meas], minlength=n_q_int).cpu().numpy().astype(np.float64)
+            intensity = np.full(n_q_int, np.nan, dtype=np.float64)
+            np.divide(sums, cnt, out=intensity, where=cnt > 0)
+            coverage = np.divide(cnt, geom_cnt, out=np.zeros(n_q_int, dtype=np.float64), where=geom_cnt > 0)
+            return {
+                "q": q_centers,
+                "geometry_counts": geom_cnt,
+                "counts": cnt,
+                "sums": sums,
+                "intensity": intensity,
+                "coverage": coverage,
+                "flags": {
+                    "zero_q_in_window": zero_q,
+                    "masked_in_sector": bool((~u_sel).any().item()),
+                    "nonfinite_in_sector": bool((~f_sel).any().item()),
+                    "has_geometry": True,
+                    "has_measured": bool(meas.any().item()),
+                },
+                "backend_used": "torch_cuda",
+            }
+        except Exception:
+            pass
+
+    if policy.effective_backend == "opencl" and policy.selected_device is not None:
+        try:
+            rt = _get_opencl_runtime(policy.selected_device)
+            cl = rt.cl
+            mf = cl.mem_flags
+            usable_u8 = np.ascontiguousarray(usable, dtype=np.uint8)
+            n_pixels = int(img.size)
+            with rt.lock:
+                qx_key = None if geometry_fingerprint is None else ("qx", geometry_fingerprint, qx_arr.shape)
+                qy_key = None if geometry_fingerprint is None else ("qy", geometry_fingerprint, qy_arr.shape)
+                b_img = rt.get_or_upload_buffer(img)
+                b_qx = rt.get_or_upload_buffer(qx_arr, cache_key=qx_key)
+                b_qy = rt.get_or_upload_buffer(qy_arr, cache_key=qy_key)
+                b_u = rt.get_or_upload_buffer(usable_u8)
+                b_edges = rt.get_or_upload_buffer(edges)
+                b_gc = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(n_q_int, dtype=np.uint64))
+                b_cnt = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(n_q_int, dtype=np.uint64))
+                b_sum = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(n_q_int, dtype=np.float64))
+                b_flg = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(1, dtype=np.uint32))
+
+                wg = 256
+                n_groups = max(1, min(128, (n_pixels + wg - 1) // wg))
+                use_local = (n_q_int * 24 + 64) <= rt.local_mem_bytes
+                if use_local:
+                    rt.kernels["bin_sector_local_f64"](
+                        rt.queue,
+                        (n_groups * wg,),
+                        (wg,),
+                        b_img,
+                        b_qx,
+                        b_qy,
+                        b_u,
+                        b_edges,
+                        np.uint64(n_pixels),
+                        np.float64(q_min),
+                        np.float64(q_max),
+                        np.float64(center),
+                        np.float64(half_w),
+                        np.int32(n_q_int),
+                        b_gc,
+                        b_cnt,
+                        b_sum,
+                        b_flg,
+                        cl.LocalMemory(n_q_int * 8),
+                        cl.LocalMemory(n_q_int * 8),
+                        cl.LocalMemory(n_q_int * 8),
+                    )
+                else:
+                    rt.kernels["bin_sector_global_f64"](
+                        rt.queue,
+                        (n_groups * wg,),
+                        (wg,),
+                        b_img,
+                        b_qx,
+                        b_qy,
+                        b_u,
+                        b_edges,
+                        np.uint64(n_pixels),
+                        np.float64(q_min),
+                        np.float64(q_max),
+                        np.float64(center),
+                        np.float64(half_w),
+                        np.int32(n_q_int),
+                        b_gc,
+                        b_cnt,
+                        b_sum,
+                        b_flg,
+                    )
+                out_gc = np.empty(n_q_int, dtype=np.uint64)
+                out_c = np.empty(n_q_int, dtype=np.uint64)
+                out_s = np.empty(n_q_int, dtype=np.float64)
+                out_f = np.empty(1, dtype=np.uint32)
+                cl.enqueue_copy(rt.queue, out_gc, b_gc)
+                cl.enqueue_copy(rt.queue, out_c, b_cnt)
+                cl.enqueue_copy(rt.queue, out_s, b_sum)
+                cl.enqueue_copy(rt.queue, out_f, b_flg)
+                rt.queue.finish()
+
+            geom_cnt = out_gc.astype(np.int64)
+            cnt = out_c.astype(np.int64)
+            flag_bits = int(out_f[0])
+            has_geom = bool(np.any(geom_cnt > 0))
+            intensity = np.full(n_q_int, np.nan, dtype=np.float64)
+            np.divide(out_s, cnt, out=intensity, where=cnt > 0)
+            coverage = np.divide(
+                cnt, geom_cnt, out=np.zeros(n_q_int, dtype=np.float64), where=geom_cnt > 0
+            )
+            return {
+                "q": q_centers,
+                "geometry_counts": geom_cnt,
+                "counts": cnt,
+                "sums": out_s,
+                "intensity": intensity,
+                "coverage": coverage,
+                "flags": {
+                    "zero_q_in_window": bool(flag_bits & 1),
+                    "masked_in_sector": bool(flag_bits & 2),
+                    "nonfinite_in_sector": bool(flag_bits & 4),
+                    "has_geometry": has_geom,
+                    "has_measured": bool(flag_bits & 8),
+                },
+                "backend_used": "opencl",
+            }
+        except Exception:
+            pass
+
+    return _cpu_bin_sector_profile(
+        img,
+        qx_arr,
+        qy_arr,
+        q_min=float(q_min),
+        q_max=float(q_max),
+        azimuth_center_deg=float(azimuth_center_deg),
+        azimuth_half_width_deg=float(azimuth_half_width_deg),
+        n_q=n_q_int,
+        usable=usable,
+        edges=edges,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Kernel 2: 2D Azimuthal Binning (azimuthal_analysis, observables, physics)
+# ---------------------------------------------------------------------------
+
+def _cpu_bin_azimuthal_profile(
+    img: Any,
+    qx: Any,
+    qy: Any,
+    usable: Any,
+    *,
+    q_min: float,
+    q_max: float,
+    n_bins: int,
+    angle_range: str,
+    statistic: str,
+    exclude_zero_q: bool,
+    require_finite_val_for_cand: bool,
+) -> dict[str, Any]:
+    import numpy as np
+
+    q = np.hypot(qx, qy)
+    finite_geom = np.isfinite(qx) & np.isfinite(qy) & np.isfinite(q)
+    has_finite_geom = bool(np.any(finite_geom))
+    cand = finite_geom & (q >= q_min) & (q <= q_max)
+    if exclude_zero_q:
+        cand &= q > 0.0
+    if require_finite_val_for_cand:
+        cand &= np.isfinite(img)
+    selected = cand & usable & np.isfinite(img)
+
+    if angle_range == "zero_360":
+        step = 360.0 / float(n_bins)
+        centers = (np.arange(n_bins, dtype=np.float64) + 0.5) * step
+        ang_c = np.mod(np.degrees(np.arctan2(qy[cand], qx[cand])), 360.0)
+        idx_c = np.clip(np.floor(ang_c * (float(n_bins) / 360.0)).astype(np.int64), 0, n_bins - 1)
+        ang_s = np.mod(np.degrees(np.arctan2(qy[selected], qx[selected])), 360.0)
+        idx_s = np.clip(np.floor(ang_s * (float(n_bins) / 360.0)).astype(np.int64), 0, n_bins - 1)
+    else:
+        edges = np.linspace(-np.pi, np.pi, n_bins + 1, dtype=np.float64)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+        ang_c = np.mod(np.arctan2(qy[cand], qx[cand]) + np.pi, 2.0 * np.pi) - np.pi
+        idx_c = np.clip(np.digitize(ang_c, edges, right=False) - 1, 0, n_bins - 1)
+        ang_s = np.mod(np.arctan2(qy[selected], qx[selected]) + np.pi, 2.0 * np.pi) - np.pi
+        idx_s = np.clip(np.digitize(ang_s, edges, right=False) - 1, 0, n_bins - 1)
+
+    cand_counts = np.bincount(idx_c, minlength=n_bins).astype(np.int64)
+    counts = np.bincount(idx_s, minlength=n_bins).astype(np.int64)
+    vals_s = img[selected]
+    sums = np.bincount(idx_s, weights=vals_s, minlength=n_bins).astype(np.float64)
+    intensity = np.full(n_bins, np.nan, dtype=np.float64)
+    if statistic == "sum":
+        intensity[counts > 0] = sums[counts > 0]
+    else:
+        np.divide(sums, counts, out=intensity, where=counts > 0)
+    coverage = np.divide(
+        counts, cand_counts, out=np.zeros(n_bins, dtype=np.float64), where=cand_counts > 0
+    )
+
+    qx_s = qx[selected]
+    qy_s = qy[selected]
+    qcode = (qx_s < 0.0).astype(np.int8) | ((qy_s < 0.0).astype(np.int8) << 1)
+    q_cnt = np.bincount(qcode, minlength=4).astype(np.int64)
+    q_sum = (
+        np.bincount(qcode, weights=vals_s, minlength=4).astype(np.float64)
+        if vals_s.size
+        else np.zeros(4, dtype=np.float64)
+    )
+    return {
+        "centers": centers,
+        "candidate_counts": cand_counts,
+        "counts": counts,
+        "sums": sums,
+        "intensity": intensity,
+        "coverage": coverage,
+        "quadrant_counts": q_cnt,
+        "quadrant_sums": q_sum,
+        "has_finite_geometry": has_finite_geom,
+        "masked_in_window": bool(np.any(cand & ~usable)),
+        "nonfinite_in_window": bool(np.any(cand & ~np.isfinite(img))),
+        "backend_used": "cpu",
+    }
+
+
+def gpu_bin_azimuthal_profile(
+    image: Any,
+    qx: Any,
+    qy: Any,
+    *,
+    q_min: float,
+    q_max: float,
+    n_bins: int = 360,
+    valid_mask: Any = None,
+    angle_range: str = "minus_pi_pi",
+    statistic: str = "mean",
+    exclude_zero_q: bool = True,
+    require_finite_val_for_cand: bool = False,
+    backend: str | None = None,
+    device: str | None = None,
+    min_pixels: int | None = None,
+    force_gpu: bool | None = None,
+    geometry_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Bin 2D pixels inside ``[q_min, q_max]`` into uniform azimuthal bins on GPU/CPU."""
+
+    import numpy as np
+
+    img = np.ascontiguousarray(image, dtype=np.float64)
+    qx_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qx, dtype=np.float64), img.shape))
+    qy_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qy, dtype=np.float64), img.shape))
+    usable = (
+        np.ones(img.shape, dtype=bool)
+        if valid_mask is None
+        else np.ascontiguousarray(np.broadcast_to(np.asarray(valid_mask, dtype=bool), img.shape))
+    )
+    n_b = int(n_bins)
+    policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
+    if not _should_use_gpu(img.size, policy, force_gpu=force_gpu):
+        return _cpu_bin_azimuthal_profile(
+            img,
+            qx_arr,
+            qy_arr,
+            usable,
+            q_min=float(q_min),
+            q_max=float(q_max),
+            n_bins=n_b,
+            angle_range=angle_range,
+            statistic=statistic,
+            exclude_zero_q=bool(exclude_zero_q),
+            require_finite_val_for_cand=bool(require_finite_val_for_cand),
+        )
+
+    if policy.effective_backend == "opencl" and policy.selected_device is not None:
+        try:
+            rt = _get_opencl_runtime(policy.selected_device)
+            if (n_b * 24 + 128) <= rt.local_mem_bytes:
+                cl = rt.cl
+                mf = cl.mem_flags
+                mode_zero_360 = 1 if angle_range == "zero_360" else 0
+                edges = np.linspace(-np.pi, np.pi, n_b + 1, dtype=np.float64)
+                centers = (
+                    (np.arange(n_b, dtype=np.float64) + 0.5) * (360.0 / float(n_b))
+                    if mode_zero_360
+                    else 0.5 * (edges[:-1] + edges[1:])
+                )
+                usable_u8 = np.ascontiguousarray(usable, dtype=np.uint8)
+                n_pixels = int(img.size)
+                with rt.lock:
+                    qx_key = None if geometry_fingerprint is None else ("qx", geometry_fingerprint, qx_arr.shape)
+                    qy_key = None if geometry_fingerprint is None else ("qy", geometry_fingerprint, qy_arr.shape)
+                    b_img = rt.get_or_upload_buffer(img)
+                    b_qx = rt.get_or_upload_buffer(qx_arr, cache_key=qx_key)
+                    b_qy = rt.get_or_upload_buffer(qy_arr, cache_key=qy_key)
+                    b_u = rt.get_or_upload_buffer(usable_u8)
+                    b_edges = rt.get_or_upload_buffer(edges)
+                    b_cc = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(n_b, dtype=np.uint64))
+                    b_cnt = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(n_b, dtype=np.uint64))
+                    b_sum = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(n_b, dtype=np.float64))
+                    b_qc = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(4, dtype=np.uint64))
+                    b_qs = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(4, dtype=np.float64))
+                    b_flg = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(1, dtype=np.uint32))
+
+                    wg = 256
+                    n_groups = max(1, min(128, (n_pixels + wg - 1) // wg))
+                    rt.kernels["bin_azimuthal_local_f64"](
+                        rt.queue,
+                        (n_groups * wg,),
+                        (wg,),
+                        b_img,
+                        b_qx,
+                        b_qy,
+                        b_u,
+                        b_edges,
+                        np.uint64(n_pixels),
+                        np.float64(q_min),
+                        np.float64(q_max),
+                        np.int32(n_b),
+                        np.int32(mode_zero_360),
+                        np.int32(1 if exclude_zero_q else 0),
+                        np.int32(1 if require_finite_val_for_cand else 0),
+                        b_cc,
+                        b_cnt,
+                        b_sum,
+                        b_qc,
+                        b_qs,
+                        b_flg,
+                        cl.LocalMemory(n_b * 8),
+                        cl.LocalMemory(n_b * 8),
+                        cl.LocalMemory(n_b * 8),
+                    )
+                    out_cc = np.empty(n_b, dtype=np.uint64)
+                    out_c = np.empty(n_b, dtype=np.uint64)
+                    out_s = np.empty(n_b, dtype=np.float64)
+                    out_qc = np.empty(4, dtype=np.uint64)
+                    out_qs = np.empty(4, dtype=np.float64)
+                    out_f = np.empty(1, dtype=np.uint32)
+                    cl.enqueue_copy(rt.queue, out_cc, b_cc)
+                    cl.enqueue_copy(rt.queue, out_c, b_cnt)
+                    cl.enqueue_copy(rt.queue, out_s, b_sum)
+                    cl.enqueue_copy(rt.queue, out_qc, b_qc)
+                    cl.enqueue_copy(rt.queue, out_qs, b_qs)
+                    cl.enqueue_copy(rt.queue, out_f, b_flg)
+                    rt.queue.finish()
+
+                cand_counts = out_cc.astype(np.int64)
+                counts = out_c.astype(np.int64)
+                intensity = np.full(n_b, np.nan, dtype=np.float64)
+                if statistic == "sum":
+                    intensity[counts > 0] = out_s[counts > 0]
+                else:
+                    np.divide(out_s, counts, out=intensity, where=counts > 0)
+                coverage = np.divide(
+                    counts, cand_counts, out=np.zeros(n_b, dtype=np.float64), where=cand_counts > 0
+                )
+                return {
+                    "centers": centers,
+                    "candidate_counts": cand_counts,
+                    "counts": counts,
+                    "sums": out_s,
+                    "intensity": intensity,
+                    "coverage": coverage,
+                    "quadrant_counts": out_qc.astype(np.int64),
+                    "quadrant_sums": out_qs,
+                    "has_finite_geometry": bool(int(out_f[0]) & 1),
+                    "masked_in_window": bool(int(out_f[0]) & 2),
+                    "nonfinite_in_window": bool(int(out_f[0]) & 4),
+                    "backend_used": "opencl",
+                }
+        except Exception:
+            pass
+
+    if policy.effective_backend in {"cupy", "torch_cuda"} and policy.selected_device is not None:
+        try:
+            if policy.effective_backend == "cupy":
+                import cupy as cp  # type: ignore[import-not-found]
+
+                with cp.cuda.Device(policy.selected_device.device_index):
+                    d_img = cp.asarray(img)
+                    d_qx = cp.asarray(qx_arr)
+                    d_qy = cp.asarray(qy_arr)
+                    d_u = cp.asarray(usable)
+                    d_q = cp.hypot(d_qx, d_qy)
+                    finite_g = cp.isfinite(d_qx) & cp.isfinite(d_qy) & cp.isfinite(d_q)
+                    has_fg = bool(cp.any(finite_g).item())
+                    cand = finite_g & (d_q >= q_min) & (d_q <= q_max)
+                    if exclude_zero_q:
+                        cand &= d_q > 0.0
+                    if require_finite_val_for_cand:
+                        cand &= cp.isfinite(d_img)
+                    sel = cand & d_u & cp.isfinite(d_img)
+                    if angle_range == "zero_360":
+                        centers = (np.arange(n_b, dtype=np.float64) + 0.5) * (360.0 / float(n_b))
+                        ac = cp.mod(cp.degrees(cp.arctan2(d_qy[cand], d_qx[cand])), 360.0)
+                        ic = cp.clip(cp.floor(ac * (float(n_b) / 360.0)).astype(cp.int64), 0, n_b - 1)
+                        as_ = cp.mod(cp.degrees(cp.arctan2(d_qy[sel], d_qx[sel])), 360.0)
+                        is_ = cp.clip(cp.floor(as_ * (float(n_b) / 360.0)).astype(cp.int64), 0, n_b - 1)
+                    else:
+                        edges = np.linspace(-np.pi, np.pi, n_b + 1, dtype=np.float64)
+                        centers = 0.5 * (edges[:-1] + edges[1:])
+                        d_edges = cp.asarray(edges)
+                        ac = cp.mod(cp.arctan2(d_qy[cand], d_qx[cand]) + np.pi, 2.0 * np.pi) - np.pi
+                        ic = cp.clip(cp.searchsorted(d_edges, ac, side="right") - 1, 0, n_b - 1)
+                        as_ = cp.mod(cp.arctan2(d_qy[sel], d_qx[sel]) + np.pi, 2.0 * np.pi) - np.pi
+                        is_ = cp.clip(cp.searchsorted(d_edges, as_, side="right") - 1, 0, n_b - 1)
+                    vals_s = d_img[sel]
+                    cand_counts = cp.asnumpy(cp.bincount(ic, minlength=n_b)).astype(np.int64)
+                    counts = cp.asnumpy(cp.bincount(is_, minlength=n_b)).astype(np.int64)
+                    sums = cp.asnumpy(cp.bincount(is_, weights=vals_s, minlength=n_b)).astype(np.float64)
+                    qcode = (d_qx[sel] < 0.0).astype(cp.int64) | ((d_qy[sel] < 0.0).astype(cp.int64) << 1)
+                    q_cnt = cp.asnumpy(cp.bincount(qcode, minlength=4)).astype(np.int64)
+                    q_sum = cp.asnumpy(cp.bincount(qcode, weights=vals_s, minlength=4)).astype(np.float64)
+                    masked_win = bool(cp.any(cand & ~d_u).item())
+                    nonfin_win = bool(cp.any(cand & ~cp.isfinite(d_img)).item())
+            else:
+                import torch  # type: ignore[import-not-found]
+
+                dev = torch.device(f"cuda:{policy.selected_device.device_index}")
+                t_img = torch.as_tensor(img, dtype=torch.float64, device=dev)
+                t_qx = torch.as_tensor(qx_arr, dtype=torch.float64, device=dev)
+                t_qy = torch.as_tensor(qy_arr, dtype=torch.float64, device=dev)
+                t_u = torch.as_tensor(usable, dtype=torch.bool, device=dev)
+                t_q = torch.hypot(t_qx, t_qy)
+                finite_g = torch.isfinite(t_qx) & torch.isfinite(t_qy) & torch.isfinite(t_q)
+                has_fg = bool(finite_g.any().item())
+                cand = finite_g & (t_q >= q_min) & (t_q <= q_max)
+                if exclude_zero_q:
+                    cand &= t_q > 0.0
+                if require_finite_val_for_cand:
+                    cand &= torch.isfinite(t_img)
+                sel = cand & t_u & torch.isfinite(t_img)
+                if angle_range == "zero_360":
+                    centers = (np.arange(n_b, dtype=np.float64) + 0.5) * (360.0 / float(n_b))
+                    ac = torch.remainder(torch.rad2deg(torch.atan2(t_qy[cand], t_qx[cand])), 360.0)
+                    ic = torch.clamp(torch.floor(ac * (float(n_b) / 360.0)).to(torch.int64), 0, n_b - 1)
+                    as_ = torch.remainder(torch.rad2deg(torch.atan2(t_qy[sel], t_qx[sel])), 360.0)
+                    is_ = torch.clamp(torch.floor(as_ * (float(n_b) / 360.0)).to(torch.int64), 0, n_b - 1)
+                else:
+                    edges = np.linspace(-np.pi, np.pi, n_b + 1, dtype=np.float64)
+                    centers = 0.5 * (edges[:-1] + edges[1:])
+                    t_edges = torch.as_tensor(edges, dtype=torch.float64, device=dev)
+                    ac = torch.remainder(torch.atan2(t_qy[cand], t_qx[cand]) + math.pi, 2.0 * math.pi) - math.pi
+                    ic = torch.clamp(torch.searchsorted(t_edges, ac, right=True) - 1, 0, n_b - 1)
+                    as_ = torch.remainder(torch.atan2(t_qy[sel], t_qx[sel]) + math.pi, 2.0 * math.pi) - math.pi
+                    is_ = torch.clamp(torch.searchsorted(t_edges, as_, right=True) - 1, 0, n_b - 1)
+                vals_s = t_img[sel]
+                cand_counts = torch.bincount(ic, minlength=n_b).cpu().numpy().astype(np.int64)
+                counts = torch.bincount(is_, minlength=n_b).cpu().numpy().astype(np.int64)
+                sums = torch.bincount(is_, weights=vals_s, minlength=n_b).cpu().numpy().astype(np.float64)
+                qcode = (t_qx[sel] < 0.0).to(torch.int64) | ((t_qy[sel] < 0.0).to(torch.int64) << 1)
+                q_cnt = torch.bincount(qcode, minlength=4).cpu().numpy().astype(np.int64)
+                q_sum = torch.bincount(qcode, weights=vals_s, minlength=4).cpu().numpy().astype(np.float64)
+                masked_win = bool((cand & ~t_u).any().item())
+                nonfin_win = bool((cand & ~torch.isfinite(t_img)).any().item())
+
+            intensity = np.full(n_b, np.nan, dtype=np.float64)
+            if statistic == "sum":
+                intensity[counts > 0] = sums[counts > 0]
+            else:
+                np.divide(sums, counts, out=intensity, where=counts > 0)
+            coverage = np.divide(
+                counts, cand_counts, out=np.zeros(n_b, dtype=np.float64), where=cand_counts > 0
+            )
+            return {
+                "centers": centers,
+                "candidate_counts": cand_counts,
+                "counts": counts,
+                "sums": sums,
+                "intensity": intensity,
+                "coverage": coverage,
+                "quadrant_counts": q_cnt,
+                "quadrant_sums": q_sum,
+                "has_finite_geometry": has_fg,
+                "masked_in_window": masked_win,
+                "nonfinite_in_window": nonfin_win,
+                "backend_used": policy.effective_backend,
+            }
+        except Exception:
+            pass
+
+    return _cpu_bin_azimuthal_profile(
+        img,
+        qx_arr,
+        qy_arr,
+        usable,
+        q_min=float(q_min),
+        q_max=float(q_max),
+        n_bins=n_b,
+        angle_range=angle_range,
+        statistic=statistic,
+        exclude_zero_q=bool(exclude_zero_q),
+        require_finite_val_for_cand=bool(require_finite_val_for_cand),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Kernel 3: 2D Polar / Annular Binning (annular_trace & _azimuthal_peak_ridges)
+# ---------------------------------------------------------------------------
+
+def _cpu_polar_bin_2d(
+    values: Any,
+    q: Any,
+    angle: Any,
+    valid: Any,
+    *,
+    q_min: float,
+    q_max: float,
+    n_q: int,
+    n_angle: int,
+) -> dict[str, Any]:
+    import numpy as np
+
+    q_span = max(float(q_max) - float(q_min), float(np.finfo(float).eps))
+    q_idx_f = (q - float(q_min)) / q_span * int(n_q)
+    q_idx = np.clip(
+        np.floor(np.where(np.isfinite(q_idx_f), q_idx_f, 0.0)).astype(np.int64),
+        0,
+        int(n_q) - 1,
+    )
+    a_idx_f = (angle + np.pi) / (2.0 * np.pi) * int(n_angle)
+    a_idx = np.clip(
+        np.floor(np.where(np.isfinite(a_idx_f), a_idx_f, 0.0)).astype(np.int64),
+        0,
+        int(n_angle) - 1,
+    )
+    candidate = np.isfinite(q) & np.isfinite(angle) & (q >= q_min) & (q <= q_max)
+    selected = candidate & valid & np.isfinite(values)
+    flat_c = q_idx[candidate] * int(n_angle) + a_idx[candidate]
+    flat_s = q_idx[selected] * int(n_angle) + a_idx[selected]
+    total = int(n_q) * int(n_angle)
+    cand_counts = np.bincount(flat_c, minlength=total).astype(np.int64).reshape(int(n_q), int(n_angle))
+    counts = np.bincount(flat_s, minlength=total).astype(np.int64).reshape(int(n_q), int(n_angle))
+    sums = np.bincount(flat_s, weights=values[selected], minlength=total).astype(np.float64).reshape(
+        int(n_q), int(n_angle)
+    )
+    profile = np.divide(
+        sums,
+        counts,
+        out=np.full((int(n_q), int(n_angle)), np.nan, dtype=np.float64),
+        where=counts > 0,
+    )
+    coverage = np.divide(
+        counts,
+        cand_counts,
+        out=np.zeros_like(profile),
+        where=cand_counts > 0,
+    )
+    return {
+        "candidate_counts": cand_counts,
+        "counts": counts,
+        "sums": sums,
+        "profile": profile,
+        "coverage": coverage,
+        "backend_used": "cpu",
+    }
+
+
+def gpu_polar_bin_2d(
+    values: Any,
+    q: Any,
+    angle: Any,
+    valid: Any,
+    *,
+    q_min: float,
+    q_max: float,
+    n_q: int,
+    n_angle: int,
+    backend: str | None = None,
+    device: str | None = None,
+    min_pixels: int | None = None,
+    force_gpu: bool | None = None,
+    geometry_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Bin 2D detector pixels into an ``(n_q, n_angle)`` polar grid on GPU or CPU.
+
+    Matches :func:`butterfly_saxs._observables_ridges._azimuthal_peak_ridges`
+    binning semantics identically (``q`` in ``[q_min, q_max]``, ``angle`` in ``[-pi, pi]``).
+    """
+
+    import numpy as np
+
+    val_arr = np.ascontiguousarray(values, dtype=np.float64).ravel()
+    q_arr = np.ascontiguousarray(q, dtype=np.float64).ravel()
+    ang_arr = np.ascontiguousarray(angle, dtype=np.float64).ravel()
+    valid_arr = np.ascontiguousarray(valid, dtype=bool).ravel()
+    nq = int(n_q)
+    na = int(n_angle)
+    total = nq * na
+
+    policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
+    if not _should_use_gpu(val_arr.size, policy, force_gpu=force_gpu):
+        return _cpu_polar_bin_2d(
+            val_arr, q_arr, ang_arr, valid_arr, q_min=float(q_min), q_max=float(q_max), n_q=nq, n_angle=na
+        )
+
+    if policy.effective_backend == "cupy" and policy.selected_device is not None:
+        try:
+            import cupy as cp  # type: ignore[import-not-found]
+
+            with cp.cuda.Device(policy.selected_device.device_index):
+                dv = cp.asarray(val_arr)
+                dq = cp.asarray(q_arr)
+                da = cp.asarray(ang_arr)
+                dm = cp.asarray(valid_arr)
+                q_span = max(float(q_max) - float(q_min), float(np.finfo(float).eps))
+                cand = cp.isfinite(dq) & cp.isfinite(da) & (dq >= q_min) & (dq <= q_max)
+                sel = cand & dm & cp.isfinite(dv)
+                qc = cp.clip(cp.floor((dq[cand] - q_min) / q_span * nq).astype(cp.int64), 0, nq - 1)
+                ac = cp.clip(cp.floor((da[cand] + np.pi) / (2.0 * np.pi) * na).astype(cp.int64), 0, na - 1)
+                qs = cp.clip(cp.floor((dq[sel] - q_min) / q_span * nq).astype(cp.int64), 0, nq - 1)
+                as_ = cp.clip(cp.floor((da[sel] + np.pi) / (2.0 * np.pi) * na).astype(cp.int64), 0, na - 1)
+                cand_counts = cp.asnumpy(cp.bincount(qc * na + ac, minlength=total)).astype(np.int64).reshape(nq, na)
+                counts = cp.asnumpy(cp.bincount(qs * na + as_, minlength=total)).astype(np.int64).reshape(nq, na)
+                sums = cp.asnumpy(cp.bincount(qs * na + as_, weights=dv[sel], minlength=total)).astype(np.float64).reshape(nq, na)
+            profile = np.divide(sums, counts, out=np.full((nq, na), np.nan, dtype=np.float64), where=counts > 0)
+            coverage = np.divide(counts, cand_counts, out=np.zeros_like(profile), where=cand_counts > 0)
+            return {
+                "candidate_counts": cand_counts,
+                "counts": counts,
+                "sums": sums,
+                "profile": profile,
+                "coverage": coverage,
+                "backend_used": "cupy",
+            }
+        except Exception:
+            pass
+
+    if policy.effective_backend == "torch_cuda" and policy.selected_device is not None:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            dev = torch.device(f"cuda:{policy.selected_device.device_index}")
+            tv = torch.as_tensor(val_arr, dtype=torch.float64, device=dev)
+            tq = torch.as_tensor(q_arr, dtype=torch.float64, device=dev)
+            ta = torch.as_tensor(ang_arr, dtype=torch.float64, device=dev)
+            tm = torch.as_tensor(valid_arr, dtype=torch.bool, device=dev)
+            q_span = max(float(q_max) - float(q_min), float(np.finfo(float).eps))
+            cand = torch.isfinite(tq) & torch.isfinite(ta) & (tq >= q_min) & (tq <= q_max)
+            sel = cand & tm & torch.isfinite(tv)
+            qc = torch.clamp(torch.floor((tq[cand] - q_min) / q_span * nq).to(torch.int64), 0, nq - 1)
+            ac = torch.clamp(torch.floor((ta[cand] + math.pi) / (2.0 * math.pi) * na).to(torch.int64), 0, na - 1)
+            qs = torch.clamp(torch.floor((tq[sel] - q_min) / q_span * nq).to(torch.int64), 0, nq - 1)
+            as_ = torch.clamp(torch.floor((ta[sel] + math.pi) / (2.0 * math.pi) * na).to(torch.int64), 0, na - 1)
+            cand_counts = torch.bincount(qc * na + ac, minlength=total).cpu().numpy().astype(np.int64).reshape(nq, na)
+            counts = torch.bincount(qs * na + as_, minlength=total).cpu().numpy().astype(np.int64).reshape(nq, na)
+            sums = torch.bincount(qs * na + as_, weights=tv[sel], minlength=total).cpu().numpy().astype(np.float64).reshape(nq, na)
+            profile = np.divide(sums, counts, out=np.full((nq, na), np.nan, dtype=np.float64), where=counts > 0)
+            coverage = np.divide(counts, cand_counts, out=np.zeros_like(profile), where=cand_counts > 0)
+            return {
+                "candidate_counts": cand_counts,
+                "counts": counts,
+                "sums": sums,
+                "profile": profile,
+                "coverage": coverage,
+                "backend_used": "torch_cuda",
+            }
+        except Exception:
+            pass
+
+    if policy.effective_backend == "opencl" and policy.selected_device is not None:
+        try:
+            rt = _get_opencl_runtime(policy.selected_device)
+            cl = rt.cl
+            mf = cl.mem_flags
+            valid_u8 = np.ascontiguousarray(valid_arr, dtype=np.uint8)
+            n_pixels = int(val_arr.size)
+            with rt.lock:
+                q_key = None if geometry_fingerprint is None else ("q", geometry_fingerprint, q_arr.shape)
+                a_key = None if geometry_fingerprint is None else ("ang", geometry_fingerprint, ang_arr.shape)
+                b_val = rt.get_or_upload_buffer(val_arr)
+                b_q = rt.get_or_upload_buffer(q_arr, cache_key=q_key)
+                b_ang = rt.get_or_upload_buffer(ang_arr, cache_key=a_key)
+                b_v = rt.get_or_upload_buffer(valid_u8)
+                b_cc = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(total, dtype=np.uint64))
+                b_cnt = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(total, dtype=np.uint64))
+                b_sum = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(total, dtype=np.float64))
+                wg = 256
+                n_groups = max(1, min(256, (n_pixels + wg - 1) // wg))
+                rt.kernels["bin_polar_2d_f64"](
+                    rt.queue,
+                    (n_groups * wg,),
+                    (wg,),
+                    b_val,
+                    b_q,
+                    b_ang,
+                    b_v,
+                    np.uint64(n_pixels),
+                    np.float64(q_min),
+                    np.float64(q_max),
+                    np.int32(nq),
+                    np.int32(na),
+                    b_cc,
+                    b_cnt,
+                    b_sum,
+                )
+                out_cc = np.empty(total, dtype=np.uint64)
+                out_c = np.empty(total, dtype=np.uint64)
+                out_s = np.empty(total, dtype=np.float64)
+                cl.enqueue_copy(rt.queue, out_cc, b_cc)
+                cl.enqueue_copy(rt.queue, out_c, b_cnt)
+                cl.enqueue_copy(rt.queue, out_s, b_sum)
+                rt.queue.finish()
+
+            cand_counts = out_cc.astype(np.int64).reshape(nq, na)
+            counts = out_c.astype(np.int64).reshape(nq, na)
+            sums = out_s.reshape(nq, na)
+            profile = np.divide(sums, counts, out=np.full((nq, na), np.nan, dtype=np.float64), where=counts > 0)
+            coverage = np.divide(counts, cand_counts, out=np.zeros_like(profile), where=cand_counts > 0)
+            return {
+                "candidate_counts": cand_counts,
+                "counts": counts,
+                "sums": sums,
+                "profile": profile,
+                "coverage": coverage,
+                "backend_used": "opencl",
+            }
+        except Exception:
+            pass
+
+    return _cpu_polar_bin_2d(
+        val_arr, q_arr, ang_arr, valid_arr, q_min=float(q_min), q_max=float(q_max), n_q=nq, n_angle=na
+    )
+
+
+# ---------------------------------------------------------------------------
+# Kernel 4: Multi-Sector Overlapping Radial Binning (sector_peaks.py)
+# ---------------------------------------------------------------------------
+
+def _cpu_bin_multi_sector_profiles(
+    q_values: Any,
+    angle_deg_values: Any,
+    image_values: Any,
+    finite_intensity: Any,
+    q_edges: Any,
+    sector_centers_deg: Any,
+    half_width_tol: float,
+) -> dict[str, Any]:
+    import numpy as np
+
+    n_q = int(q_edges.size - 1)
+    n_s = int(sector_centers_deg.size)
+    bin_values = np.clip(np.searchsorted(q_edges, q_values, side="right") - 1, 0, n_q - 1).astype(
+        np.int64, copy=False
+    )
+    geom_counts = np.zeros((n_s, n_q), dtype=np.int64)
+    raw_counts = np.zeros((n_s, n_q), dtype=np.int64)
+    raw_sums = np.zeros((n_s, n_q), dtype=np.float64)
+    for s_idx, centre in enumerate(sector_centers_deg):
+        delta = np.abs((angle_deg_values - float(centre) + 180.0) % 360.0 - 180.0)
+        geometric = delta <= half_width_tol
+        geom_counts[s_idx] = np.bincount(bin_values[geometric], minlength=n_q).astype(np.int64)
+        measured = geometric & finite_intensity
+        mq = bin_values[measured]
+        raw_counts[s_idx] = np.bincount(mq, minlength=n_q).astype(np.int64)
+        raw_sums[s_idx] = np.bincount(mq, weights=image_values[measured], minlength=n_q).astype(np.float64)
+    return {
+        "geometry_counts": geom_counts,
+        "raw_counts": raw_counts,
+        "raw_sums": raw_sums,
+        "backend_used": "cpu",
+    }
+
+
+def gpu_bin_multi_sector_profiles(
+    q_values: Any,
+    angle_deg_values: Any,
+    image_values: Any,
+    finite_intensity: Any,
+    *,
+    q_edges: Any,
+    sector_centers_deg: Any,
+    sector_width_deg: float,
+    backend: str | None = None,
+    device: str | None = None,
+    min_pixels: int | None = None,
+    force_gpu: bool | None = None,
+) -> dict[str, Any]:
+    """Compute all overlapping radial-sector histograms in a single GPU pass."""
+
+    import numpy as np
+
+    qv = np.ascontiguousarray(q_values, dtype=np.float64).ravel()
+    av = np.ascontiguousarray(angle_deg_values, dtype=np.float64).ravel()
+    iv = np.ascontiguousarray(image_values, dtype=np.float64).ravel()
+    fv = np.ascontiguousarray(finite_intensity, dtype=bool).ravel()
+    edges = np.ascontiguousarray(q_edges, dtype=np.float64).ravel()
+    centres = np.ascontiguousarray(sector_centers_deg, dtype=np.float64).ravel()
+    n_q = int(edges.size - 1)
+    n_s = int(centres.size)
+    half_width_tol = 0.5 * float(sector_width_deg) + 1e-12
+
+    if qv.size == 0 or n_q <= 0 or n_s <= 0:
+        return {
+            "geometry_counts": np.zeros((max(n_s, 0), max(n_q, 0)), dtype=np.int64),
+            "raw_counts": np.zeros((max(n_s, 0), max(n_q, 0)), dtype=np.int64),
+            "raw_sums": np.zeros((max(n_s, 0), max(n_q, 0)), dtype=np.float64),
+            "backend_used": "cpu",
+        }
+
+    policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
+    # Effective work scales with n_window * n_sectors; allow offload once total ops >= min_pixels.
+    effective_work = int(qv.size) * max(1, n_s // 4)
+    if not _should_use_gpu(effective_work, policy, force_gpu=force_gpu):
+        return _cpu_bin_multi_sector_profiles(qv, av, iv, fv, edges, centres, half_width_tol)
+
+    if policy.effective_backend == "opencl" and policy.selected_device is not None:
+        try:
+            rt = _get_opencl_runtime(policy.selected_device)
+            cl = rt.cl
+            mf = cl.mem_flags
+            total = n_s * n_q
+            valid_u8 = np.ascontiguousarray(fv, dtype=np.uint8)
+            with rt.lock:
+                # Deterministic zero-atomic 2-pass chunk+reduce: keep scratch <= ~32 MB.
+                max_chunks_mem = max(1, (32 * 1024 * 1024) // max(total * 24, 1))
+                n_chunks = max(1, min(64, max_chunks_mem, max(1, int(qv.size) // 256)))
+                part_total = total * n_chunks
+                b_q = rt.get_or_upload_buffer(qv)
+                b_a = rt.get_or_upload_buffer(av)
+                b_i = rt.get_or_upload_buffer(iv)
+                b_v = rt.get_or_upload_buffer(valid_u8)
+                b_e = rt.get_or_upload_buffer(edges)
+                b_c = rt.get_or_upload_buffer(centres)
+                b_pgc = cl.Buffer(rt.ctx, mf.READ_WRITE, size=part_total * 8)
+                b_prc = cl.Buffer(rt.ctx, mf.READ_WRITE, size=part_total * 8)
+                b_prs = cl.Buffer(rt.ctx, mf.READ_WRITE, size=part_total * 8)
+                b_gc = cl.Buffer(rt.ctx, mf.WRITE_ONLY, size=total * 8)
+                b_rc = cl.Buffer(rt.ctx, mf.WRITE_ONLY, size=total * 8)
+                b_rs = cl.Buffer(rt.ctx, mf.WRITE_ONLY, size=total * 8)
+                rt.kernels["multi_sector_chunk_f64"](
+                    rt.queue,
+                    (n_s * n_chunks,),
+                    None,
+                    b_q,
+                    b_a,
+                    b_i,
+                    b_v,
+                    b_e,
+                    b_c,
+                    np.uint64(qv.size),
+                    np.float64(edges[0]),
+                    np.float64(edges[-1]),
+                    np.float64(half_width_tol),
+                    np.int32(n_q),
+                    np.int32(n_s),
+                    np.int32(n_chunks),
+                    b_pgc,
+                    b_prc,
+                    b_prs,
+                )
+                rt.kernels["multi_sector_reduce_f64"](
+                    rt.queue,
+                    (total,),
+                    None,
+                    b_pgc,
+                    b_prc,
+                    b_prs,
+                    np.int32(n_q),
+                    np.int32(n_s),
+                    np.int32(n_chunks),
+                    b_gc,
+                    b_rc,
+                    b_rs,
+                )
+                out_gc = np.empty(total, dtype=np.uint64)
+                out_rc = np.empty(total, dtype=np.uint64)
+                out_rs = np.empty(total, dtype=np.float64)
+                cl.enqueue_copy(rt.queue, out_gc, b_gc)
+                cl.enqueue_copy(rt.queue, out_rc, b_rc)
+                cl.enqueue_copy(rt.queue, out_rs, b_rs)
+                rt.queue.finish()
+
+            return {
+                "geometry_counts": out_gc.astype(np.int64).reshape(n_s, n_q),
+                "raw_counts": out_rc.astype(np.int64).reshape(n_s, n_q),
+                "raw_sums": out_rs.reshape(n_s, n_q),
+                "backend_used": "opencl",
+            }
+        except Exception:
+            pass
+
+    return _cpu_bin_multi_sector_profiles(qv, av, iv, fv, edges, centres, half_width_tol)
+
+
+# ---------------------------------------------------------------------------
+# Kernel 5: 2D Direct Azimuthal Harmonics Projection (m = 0, 2, 4, 6)
+# ---------------------------------------------------------------------------
+
+def gpu_azimuthal_harmonics(
+    image: Any,
+    qx: Any,
+    qy: Any,
+    *,
+    q_min: float,
+    q_max: float,
+    valid_mask: Any = None,
+    backend: str | None = None,
+    device: str | None = None,
+    min_pixels: int | None = None,
+    force_gpu: bool | None = None,
+    geometry_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Compute direct 2D pixel azimuthal Fourier moments (m = 0, 2, 4, 6) over a q annulus."""
+
+    import numpy as np
+
+    img = np.ascontiguousarray(image, dtype=np.float64)
+    qx_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qx, dtype=np.float64), img.shape))
+    qy_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qy, dtype=np.float64), img.shape))
+    usable = (
+        np.ones(img.shape, dtype=bool)
+        if valid_mask is None
+        else np.ascontiguousarray(np.broadcast_to(np.asarray(valid_mask, dtype=bool), img.shape))
+    )
+
+    def _package(count: int, moments: np.ndarray, used_backend: str) -> dict[str, Any]:
+        if count <= 0:
+            return {
+                "n_pixels": 0,
+                "a0": None,
+                "a2_cos": None,
+                "b2_sin": None,
+                "a4_cos": None,
+                "b4_sin": None,
+                "a6_cos": None,
+                "b6_sin": None,
+                "A2": None,
+                "A4": None,
+                "A6": None,
+                "phi2_deg": None,
+                "backend_used": used_backend,
+            }
+        a0 = float(moments[0] / count)
+        a2 = float(2.0 * moments[1] / count)
+        b2 = float(2.0 * moments[2] / count)
+        a4 = float(2.0 * moments[3] / count)
+        b4 = float(2.0 * moments[4] / count)
+        a6 = float(2.0 * moments[5] / count)
+        b6 = float(2.0 * moments[6] / count)
+        denom = abs(a0) if abs(a0) > 1e-30 else float("nan")
+        amp2 = math.hypot(a2, b2)
+        amp4 = math.hypot(a4, b4)
+        amp6 = math.hypot(a6, b6)
+        phi2 = (0.5 * math.degrees(math.atan2(b2, a2))) % 180.0
+        return {
+            "n_pixels": int(count),
+            "a0": a0,
+            "a2_cos": a2,
+            "b2_sin": b2,
+            "a4_cos": a4,
+            "b4_sin": b4,
+            "a6_cos": a6,
+            "b6_sin": b6,
+            "A2": float(amp2 / denom) if math.isfinite(denom) else None,
+            "A4": float(amp4 / denom) if math.isfinite(denom) else None,
+            "A6": float(amp6 / denom) if math.isfinite(denom) else None,
+            "phi2_deg": float(phi2),
+            "backend_used": used_backend,
+        }
+
+    policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
+    if _should_use_gpu(img.size, policy, force_gpu=force_gpu):
+        if policy.effective_backend == "opencl" and policy.selected_device is not None:
+            try:
+                rt = _get_opencl_runtime(policy.selected_device)
+                cl = rt.cl
+                mf = cl.mem_flags
+                usable_u8 = np.ascontiguousarray(usable, dtype=np.uint8)
+                n_pixels = int(img.size)
+                with rt.lock:
+                    qx_key = None if geometry_fingerprint is None else ("qx", geometry_fingerprint, qx_arr.shape)
+                    qy_key = None if geometry_fingerprint is None else ("qy", geometry_fingerprint, qy_arr.shape)
+                    b_img = rt.get_or_upload_buffer(img)
+                    b_qx = rt.get_or_upload_buffer(qx_arr, cache_key=qx_key)
+                    b_qy = rt.get_or_upload_buffer(qy_arr, cache_key=qy_key)
+                    b_u = rt.get_or_upload_buffer(usable_u8)
+                    b_cnt = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(1, dtype=np.uint64))
+                    b_mom = cl.Buffer(rt.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.zeros(7, dtype=np.float64))
+                    wg = 256
+                    n_groups = max(1, min(256, (n_pixels + wg - 1) // wg))
+                    rt.kernels["azimuthal_harmonics_f64"](
+                        rt.queue,
+                        (n_groups * wg,),
+                        (wg,),
+                        b_img,
+                        b_qx,
+                        b_qy,
+                        b_u,
+                        np.uint64(n_pixels),
+                        np.float64(q_min),
+                        np.float64(q_max),
+                        b_cnt,
+                        b_mom,
+                    )
+                    out_c = np.empty(1, dtype=np.uint64)
+                    out_m = np.empty(7, dtype=np.float64)
+                    cl.enqueue_copy(rt.queue, out_c, b_cnt)
+                    cl.enqueue_copy(rt.queue, out_m, b_mom)
+                    rt.queue.finish()
+                return _package(int(out_c[0]), out_m, "opencl")
+            except Exception:
+                pass
+        elif policy.effective_backend == "cupy" and policy.selected_device is not None:
+            try:
+                import cupy as cp  # type: ignore[import-not-found]
+
+                with cp.cuda.Device(policy.selected_device.device_index):
+                    d_img = cp.asarray(img)
+                    d_qx = cp.asarray(qx_arr)
+                    d_qy = cp.asarray(qy_arr)
+                    d_u = cp.asarray(usable)
+                    d_q = cp.hypot(d_qx, d_qy)
+                    sel = d_u & cp.isfinite(d_img) & cp.isfinite(d_q) & (d_q > 0.0) & (d_q >= q_min) & (d_q <= q_max)
+                    cnt = int(cp.count_nonzero(sel).item())
+                    if cnt == 0:
+                        return _package(0, np.zeros(7, dtype=np.float64), "cupy")
+                    vals = d_img[sel]
+                    phi = cp.arctan2(d_qy[sel], d_qx[sel])
+                    moments = np.array(
+                        [
+                            float(cp.sum(vals).item()),
+                            float(cp.sum(vals * cp.cos(2.0 * phi)).item()),
+                            float(cp.sum(vals * cp.sin(2.0 * phi)).item()),
+                            float(cp.sum(vals * cp.cos(4.0 * phi)).item()),
+                            float(cp.sum(vals * cp.sin(4.0 * phi)).item()),
+                            float(cp.sum(vals * cp.cos(6.0 * phi)).item()),
+                            float(cp.sum(vals * cp.sin(6.0 * phi)).item()),
+                        ],
+                        dtype=np.float64,
+                    )
+                return _package(cnt, moments, "cupy")
+            except Exception:
+                pass
+        elif policy.effective_backend == "torch_cuda" and policy.selected_device is not None:
+            try:
+                import torch  # type: ignore[import-not-found]
+
+                dev = torch.device(f"cuda:{policy.selected_device.device_index}")
+                t_img = torch.as_tensor(img, dtype=torch.float64, device=dev)
+                t_qx = torch.as_tensor(qx_arr, dtype=torch.float64, device=dev)
+                t_qy = torch.as_tensor(qy_arr, dtype=torch.float64, device=dev)
+                t_u = torch.as_tensor(usable, dtype=torch.bool, device=dev)
+                t_q = torch.hypot(t_qx, t_qy)
+                sel = t_u & torch.isfinite(t_img) & torch.isfinite(t_q) & (t_q > 0.0) & (t_q >= q_min) & (t_q <= q_max)
+                cnt = int(sel.sum().item())
+                if cnt == 0:
+                    return _package(0, np.zeros(7, dtype=np.float64), "torch_cuda")
+                vals = t_img[sel]
+                phi = torch.atan2(t_qy[sel], t_qx[sel])
+                moments = np.array(
+                    [
+                        float(vals.sum().item()),
+                        float((vals * torch.cos(2.0 * phi)).sum().item()),
+                        float((vals * torch.sin(2.0 * phi)).sum().item()),
+                        float((vals * torch.cos(4.0 * phi)).sum().item()),
+                        float((vals * torch.sin(4.0 * phi)).sum().item()),
+                        float((vals * torch.cos(6.0 * phi)).sum().item()),
+                        float((vals * torch.sin(6.0 * phi)).sum().item()),
+                    ],
+                    dtype=np.float64,
+                )
+                return _package(cnt, moments, "torch_cuda")
+            except Exception:
+                pass
+
+    q_r = np.hypot(qx_arr, qy_arr)
+    sel = usable & np.isfinite(img) & np.isfinite(q_r) & (q_r > 0.0) & (q_r >= q_min) & (q_r <= q_max)
+    cnt = int(np.count_nonzero(sel))
+    if cnt == 0:
+        return _package(0, np.zeros(7, dtype=np.float64), "cpu")
+    vals = img[sel]
+    phi = np.arctan2(qy_arr[sel], qx_arr[sel])
+    moments = np.array(
+        [
+            float(np.sum(vals)),
+            float(np.sum(vals * np.cos(2.0 * phi))),
+            float(np.sum(vals * np.sin(2.0 * phi))),
+            float(np.sum(vals * np.cos(4.0 * phi))),
+            float(np.sum(vals * np.sin(4.0 * phi))),
+            float(np.sum(vals * np.cos(6.0 * phi))),
+            float(np.sum(vals * np.sin(6.0 * phi))),
+        ],
+        dtype=np.float64,
+    )
+    return _package(cnt, moments, "cpu")
+
+
+# ---------------------------------------------------------------------------
+# pyFAI OpenCL Integrator Helper
+# ---------------------------------------------------------------------------
+
+def resolve_pyfai_method(
+    *,
+    dim: int = 1,
+    split: str = "bbox",
+    algo: str = "csr",
+    backend: str | None = None,
+    device: str | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Return ``(pyfai_method_spec, metadata)`` choosing discrete NVIDIA OpenCL or Cython CPU."""
+
+    del dim
+    policy = resolve_compute_policy(backend=backend, device=device)
+    caps = detect_compute_capabilities()
+    if policy.requested_backend != "cpu" and caps.pyopencl_available and caps.opencl_devices:
+        chosen = select_gpu_device(caps.opencl_devices, policy.device_spec, allow_integrated_auto=False)
+        if chosen is not None and caps.pyfai_opencl_available:
+            target = (int(chosen.platform_index), int(chosen.device_index))
+            return (str(split), str(algo), "opencl", target), {
+                "impl": "opencl",
+                "target": list(target),
+                "device_name": chosen.name,
+                "platform_name": chosen.platform_name,
+            }
+    return (str(split), str(algo), "cython"), {
+        "impl": "cython",
+        "target": None,
+        "device_name": "CPU",
+        "platform_name": "Cython",
+    }
+
+
+def pyfai_integrate1d(
+    ai: Any,
+    data: Any,
+    npt: int,
+    *,
+    split: str = "bbox",
+    algo: str = "csr",
+    backend: str | None = None,
+    device: str | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Run ``ai.integrate1d`` on discrete OpenCL GPU when available, else Cython CPU."""
+
+    method, info = resolve_pyfai_method(dim=1, split=split, algo=algo, backend=backend, device=device)
+    if info["impl"] == "opencl":
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                return ai.integrate1d(data, int(npt), method=method, **kwargs)
+        except Exception:
+            pass
+    return ai.integrate1d(data, int(npt), method=(str(split), str(algo), "cython"), **kwargs)
+
+
+def pyfai_integrate2d(
+    ai: Any,
+    data: Any,
+    npt_rad: int,
+    npt_azim: int = 360,
+    *,
+    split: str = "bbox",
+    algo: str = "csr",
+    backend: str | None = None,
+    device: str | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Run ``ai.integrate2d`` on discrete OpenCL GPU when available, else Cython CPU."""
+
+    method, info = resolve_pyfai_method(dim=2, split=split, algo=algo, backend=backend, device=device)
+    if info["impl"] == "opencl":
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                return ai.integrate2d(data, int(npt_rad), int(npt_azim), method=method, **kwargs)
+        except Exception:
+            pass
+    return ai.integrate2d(
+        data, int(npt_rad), int(npt_azim), method=(str(split), str(algo), "cython"), **kwargs
+    )
+
+
+# ---------------------------------------------------------------------------
+# Live GPU vs CPU Benchmark (used by bsaxs-doctor --benchmark)
+# ---------------------------------------------------------------------------
+
+def run_compute_benchmark(
+    *,
+    shape: tuple[int, int] = (1024, 1024),
+    repeats: int = 3,
+    backend: str | None = None,
+    device: str | None = None,
+) -> dict[str, Any]:
+    """Run live GPU vs CPU 2D SAXS benchmarks and parity checks."""
+
+    import numpy as np
+
+    h, w = int(shape[0]), int(shape[1])
+    n_rep = max(1, int(repeats))
+    policy = resolve_compute_policy(backend=backend, device=device)
+
+    rng = np.random.default_rng(2026)
+    yy, xx = np.mgrid[-h // 2 : h - h // 2, -w // 2 : w - w // 2].astype(np.float64)
+    qx = np.ascontiguousarray(xx * 0.004)
+    qy = np.ascontiguousarray(yy * 0.004)
+    q_arr = np.ascontiguousarray(np.hypot(qx, qy))
+    ang_arr = np.ascontiguousarray(np.arctan2(qy, qx))
+    img = np.ascontiguousarray(
+        50.0
+        + 120.0 * np.exp(-0.5 * ((q_arr - 0.8) / 0.12) ** 2) * (1.0 + 0.5 * np.cos(2.0 * ang_arr))
+        + rng.normal(0.0, 0.5, size=(h, w)),
+        dtype=np.float64,
+    )
+    usable = np.ones((h, w), dtype=bool)
+    usable[h // 2 - 12 : h // 2 + 12, w // 2 - 12 : w // 2 + 12] = False
+    fp = f"bench-{h}x{w}"
+
+    def _time_fn(fn: Any) -> tuple[float, Any]:
+        # Warmup once
+        out = fn()
+        times: list[float] = []
+        for _ in range(n_rep):
+            t0 = time.perf_counter()
+            out = fn()
+            times.append((time.perf_counter() - t0) * 1000.0)
+        return float(min(times)), out
+
+    def _safe_diff(a: np.ndarray, b: np.ndarray) -> float | None:
+        both = np.isfinite(a) & np.isfinite(b)
+        if not np.any(both):
+            return 0.0
+        val = float(np.max(np.abs(a[both] - b[both])))
+        return val if math.isfinite(val) else None
+
+    # 1. density2d sector radial binning
+    cpu_sec_ms, cpu_sec = _time_fn(
+        lambda: gpu_bin_sector_profile(
+            img,
+            qx,
+            qy,
+            q_min=0.1,
+            q_max=1.8,
+            azimuth_center_deg=25.0,
+            azimuth_half_width_deg=18.0,
+            n_q=120,
+            valid_mask=usable,
+            backend="cpu",
+        )
+    )
+    gpu_sec_ms, gpu_sec = _time_fn(
+        lambda: gpu_bin_sector_profile(
+            img,
+            qx,
+            qy,
+            q_min=0.1,
+            q_max=1.8,
+            azimuth_center_deg=25.0,
+            azimuth_half_width_deg=18.0,
+            n_q=120,
+            valid_mask=usable,
+            backend=policy.requested_backend,
+            device=policy.device_spec,
+            force_gpu=policy.uses_gpu,
+            geometry_fingerprint=fp,
+        )
+    )
+
+    # 2. 2D polar/annular binning (40 rings x 72 angles)
+    cpu_pol_ms, cpu_pol = _time_fn(
+        lambda: gpu_polar_bin_2d(
+            img, q_arr, ang_arr, usable, q_min=0.1, q_max=1.8, n_q=40, n_angle=72, backend="cpu"
+        )
+    )
+    gpu_pol_ms, gpu_pol = _time_fn(
+        lambda: gpu_polar_bin_2d(
+            img,
+            q_arr,
+            ang_arr,
+            usable,
+            q_min=0.1,
+            q_max=1.8,
+            n_q=40,
+            n_angle=72,
+            backend=policy.requested_backend,
+            device=policy.device_spec,
+            force_gpu=policy.uses_gpu,
+            geometry_fingerprint=fp,
+        )
+    )
+
+    # 3. Multi-sector 72 overlapping sectors x 120 radial bins
+    in_win = (q_arr >= 0.1) & (q_arr <= 1.8)
+    qv = q_arr[in_win]
+    av_deg = np.mod(np.degrees(ang_arr[in_win]), 360.0)
+    iv = img[in_win]
+    fv = usable[in_win]
+    q_edges = np.linspace(0.1, 1.8, 121, dtype=np.float64)
+    centres = np.arange(0.0, 360.0, 5.0, dtype=np.float64)
+    cpu_ms_ms, cpu_ms = _time_fn(
+        lambda: gpu_bin_multi_sector_profiles(
+            qv,
+            av_deg,
+            iv,
+            fv,
+            q_edges=q_edges,
+            sector_centers_deg=centres,
+            sector_width_deg=10.0,
+            backend="cpu",
+        )
+    )
+    gpu_ms_ms, gpu_ms = _time_fn(
+        lambda: gpu_bin_multi_sector_profiles(
+            qv,
+            av_deg,
+            iv,
+            fv,
+            q_edges=q_edges,
+            sector_centers_deg=centres,
+            sector_width_deg=10.0,
+            backend=policy.requested_backend,
+            device=policy.device_spec,
+            force_gpu=policy.uses_gpu,
+        )
+    )
+
+    benchmarks: dict[str, Any] = {
+        "density2d_sector_binning": {
+            "cpu_ms": round(cpu_sec_ms, 3),
+            "gpu_ms": round(gpu_sec_ms, 3),
+            "speedup": round(cpu_sec_ms / max(gpu_sec_ms, 1e-6), 2),
+            "backend_used": gpu_sec["backend_used"],
+            "max_abs_diff": _safe_diff(cpu_sec["intensity"], gpu_sec["intensity"]),
+        },
+        "polar_2d_annular_binning": {
+            "cpu_ms": round(cpu_pol_ms, 3),
+            "gpu_ms": round(gpu_pol_ms, 3),
+            "speedup": round(cpu_pol_ms / max(gpu_pol_ms, 1e-6), 2),
+            "backend_used": gpu_pol["backend_used"],
+            "max_abs_diff": _safe_diff(cpu_pol["profile"], gpu_pol["profile"]),
+        },
+        "multi_sector_72x120_binning": {
+            "cpu_ms": round(cpu_ms_ms, 3),
+            "gpu_ms": round(gpu_ms_ms, 3),
+            "speedup": round(cpu_ms_ms / max(gpu_ms_ms, 1e-6), 2),
+            "backend_used": gpu_ms["backend_used"],
+            "max_abs_diff": _safe_diff(
+                np.divide(
+                    cpu_ms["raw_sums"],
+                    cpu_ms["raw_counts"],
+                    out=np.full_like(cpu_ms["raw_sums"], np.nan),
+                    where=cpu_ms["raw_counts"] > 0,
+                ),
+                np.divide(
+                    gpu_ms["raw_sums"],
+                    gpu_ms["raw_counts"],
+                    out=np.full_like(gpu_ms["raw_sums"], np.nan),
+                    where=gpu_ms["raw_counts"] > 0,
+                ),
+            ),
+        },
+    }
+
+    # 4. Optional pyFAI OpenCL vs Cython 2D integration benchmark
+    try:
+        from pyFAI.integrator.azimuthal import AzimuthalIntegrator  # type: ignore[import-not-found]
+
+        ai = AzimuthalIntegrator(
+            dist=1.0,
+            poni1=h * 0.5 * 172e-6,
+            poni2=w * 0.5 * 172e-6,
+            pixel1=172e-6,
+            pixel2=172e-6,
+            wavelength=1.0e-10,
+        )
+        img_f32 = img.astype(np.float32)
+        cpu_pf_ms, cpu_pf = _time_fn(lambda: pyfai_integrate2d(ai, img_f32, 256, 72, backend="cpu"))
+        gpu_pf_ms, gpu_pf = _time_fn(
+            lambda: pyfai_integrate2d(
+                ai,
+                img_f32,
+                256,
+                72,
+                backend=policy.requested_backend,
+                device=policy.device_spec,
+            )
+        )
+        benchmarks["pyfai_integrate2d"] = {
+            "cpu_ms": round(cpu_pf_ms, 3),
+            "gpu_ms": round(gpu_pf_ms, 3),
+            "speedup": round(cpu_pf_ms / max(gpu_pf_ms, 1e-6), 2),
+            "backend_used": str(getattr(gpu_pf, "method", "unknown")),
+            "max_abs_diff": _safe_diff(
+                np.asarray(cpu_pf.intensity, dtype=np.float64),
+                np.asarray(gpu_pf.intensity, dtype=np.float64),
+            ),
+        }
+    except Exception:
+        pass
+
+    return {
+        "shape": [h, w],
+        "n_pixels": h * w,
+        "repeats": n_rep,
+        "policy": policy.to_dict(),
+        "benchmarks": benchmarks,
+    }
+
+
+__all__ = [
+    "ComputeCapabilities",
+    "ComputePolicy",
+    "DEFAULT_GPU_MIN_PIXELS",
+    "ENV_COMPUTE_BACKEND",
+    "ENV_GPU_DEVICE",
+    "ENV_GPU_MIN_PIXELS",
+    "ENV_WORKERS",
+    "GPUDeviceInfo",
+    "VALID_COMPUTE_BACKENDS",
+    "apply_worker_blas_guard",
+    "classify_gpu_device",
+    "detect_compute_capabilities",
+    "detect_cpu_topology",
+    "gpu_azimuthal_harmonics",
+    "gpu_bin_azimuthal_profile",
+    "gpu_bin_multi_sector_profiles",
+    "gpu_bin_sector_profile",
+    "gpu_polar_bin_2d",
+    "normalize_compute_backend",
+    "pyfai_integrate1d",
+    "pyfai_integrate2d",
+    "rank_gpu_devices",
+    "reset_compute_cache",
+    "resolve_compute_policy",
+    "resolve_pyfai_method",
+    "resolve_workers",
+    "run_compute_benchmark",
+    "score_gpu_device",
+    "select_gpu_device",
+    "use_compute_policy",
+    "worker_process_initializer",
+]

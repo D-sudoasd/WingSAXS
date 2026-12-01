@@ -633,7 +633,7 @@ def init_campaign_config(
     journal_style: str | None = None,
     metadata: Mapping[str, Any] | None = None,
     beamstop_radius_px: float | str | None = None,
-    max_workers: int = 1,
+    max_workers: int | str = 1,
     deduplicate_identical_frames: bool = False,
 ) -> Path:
     """Create a validated multi-sample campaign TOML file.
@@ -642,7 +642,10 @@ def init_campaign_config(
     """
 
     canonical_preset = canonical_workflow_preset(preset)
-    workers = strict_int(max_workers, "max_workers", minimum=1)
+    if isinstance(max_workers, str) and max_workers.strip().lower() == "auto":
+        workers: int | str = "auto"
+    else:
+        workers = strict_int(max_workers, "max_workers", minimum=1)
     validated_beamstop = _validate_beamstop_radius_px(beamstop_radius_px)
     destination = Path(output_path).expanduser()
     if destination.exists() and not force:
@@ -675,7 +678,7 @@ def init_campaign_config(
         f"preset = {_toml_value(canonical_preset)}",
         f"report = {_toml_value(bool(report))}",
     ]
-    if workers > 1:
+    if workers == "auto" or (isinstance(workers, int) and workers > 1):
         lines.append(f"max_workers = {_toml_value(workers)}")
     if deduplicate_identical_frames:
         lines.append(f"deduplicate_identical_frames = {_toml_value(True)}")
@@ -884,9 +887,13 @@ def load_campaign_config(path: str | os.PathLike[str]) -> dict[str, Any]:
             }
         )
 
-    campaign_max_workers = strict_int(
-        campaign_section.get("max_workers", 1), "campaign.max_workers", minimum=1
-    )
+    raw_campaign_workers = campaign_section.get("max_workers", 1)
+    if isinstance(raw_campaign_workers, str) and raw_campaign_workers.strip().lower() == "auto":
+        campaign_max_workers: int | str = "auto"
+    else:
+        campaign_max_workers = strict_int(
+            raw_campaign_workers, "campaign.max_workers", minimum=1
+        )
     campaign_dedup = bool(
         campaign_section.get(
             "deduplicate_identical_frames",
@@ -1208,25 +1215,28 @@ def run_campaign(
     report: bool | None = None,
     journal_style: str | None = None,
     progress: Callable[[str], None] | None = None,
-    max_workers: int | None = None,
+    max_workers: int | str | None = None,
     beamstop_radius_px: float | str | None = None,
     deduplicate_identical_frames: bool | None = None,
 ) -> dict[str, Any]:
     """Execute a multi-sample campaign TOML with per-sample failure isolation.
 
     Returns a strict-JSON-safe summary dict and writes ``campaign_summary.json``
-    under ``output_root``.  Pass ``max_workers > 1`` to execute independent
-    samples concurrently via :class:`concurrent.futures.ProcessPoolExecutor`
+    under ``output_root``.  Pass ``max_workers > 1`` or ``"auto"`` to execute
+    independent samples concurrently via :class:`concurrent.futures.ProcessPoolExecutor`
     while preserving deterministic sample summary ordering and per-sample
     failure isolation.
     """
 
+    from .compute import resolve_workers
+
     started = time.monotonic()
     config = load_campaign_config(campaign_toml_path)
-    effective_workers = strict_int(
-        config.get("max_workers", 1) if max_workers is None else max_workers,
-        "max_workers",
-        minimum=1,
+    raw_workers = config.get("max_workers", 1) if max_workers is None else max_workers
+    effective_workers = resolve_workers(
+        raw_workers,
+        n_tasks=max(1, len(config["samples"])),
+        allow_zero_auto=True,
     )
     override_beamstop = (
         _validate_beamstop_radius_px(beamstop_radius_px)
@@ -1309,7 +1319,20 @@ def _run_campaign_locked(
         pool_workers = min(effective_workers, len(sample_jobs))
 
         if use_processes:
-            with ProcessPoolExecutor(max_workers=pool_workers) as executor:
+            from .compute import (
+                ENV_COMPUTE_BACKEND,
+                ENV_GPU_DEVICE,
+                worker_process_initializer,
+            )
+
+            with ProcessPoolExecutor(
+                max_workers=pool_workers,
+                initializer=worker_process_initializer,
+                initargs=(
+                    os.environ.get(ENV_COMPUTE_BACKEND),
+                    os.environ.get(ENV_GPU_DEVICE),
+                ),
+            ) as executor:
                 future_map = {
                     executor.submit(_run_sample_worker, sample, os.fspath(sample_dir), force): (
                         idx,

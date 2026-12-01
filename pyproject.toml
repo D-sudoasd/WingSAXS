@@ -39,6 +39,7 @@ dependencies = [
 [project.optional-dependencies]
 ui = ["PySide6>=6.8,<6.12", "pyqtgraph>=0.13.7"]
 hdf5 = ["h5py>=3.10"]
+gpu = ["pyopencl>=2024.1"]
 dev = [
   "pytest>=8",
   "pytest-qt>=4.4",
@@ -49,6 +50,7 @@ all = [
   "PySide6>=6.8,<6.12",
   "pyqtgraph>=0.13.7",
   "h5py>=3.10",
+  "pyopencl>=2024.1",
   "pytest>=8",
   "pytest-qt>=4.4",
   "ruff>=0.15,<0.16",

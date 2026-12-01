@@ -420,6 +420,42 @@ def _bin_azimuthal_from_2d(
     if q_window is not None:
         q_min, q_max = _validate_q_window(q_window)
         q_bounds: tuple[float | None, float | None] = (q_min, q_max)
+        if q_mag is None and chi_deg is None and geometry is None:
+            from ..compute import gpu_bin_azimuthal_profile, resolve_compute_policy
+
+            policy = resolve_compute_policy()
+            if policy.uses_gpu and img.size >= policy.min_pixels:
+                valid_for_gpu = usable if usable is not None else inclusion
+                binned = gpu_bin_azimuthal_profile(
+                    img,
+                    qx,
+                    qy,
+                    q_min=q_min,
+                    q_max=q_max,
+                    n_bins=n_bins,
+                    valid_mask=valid_for_gpu,
+                    angle_range="zero_360",
+                    statistic="mean",
+                    exclude_zero_q=True,
+                    require_finite_val_for_cand=False,
+                )
+                if not binned["has_finite_geometry"]:
+                    raise ValueError("qx and qy contain no finite reciprocal-space coordinates")
+                q_cnt = binned["quadrant_counts"]
+                q_sum = binned["quadrant_sums"]
+                quadrant_means: dict[str, float | None] = {}
+                for label, code in (("QI", 0), ("QII", 1), ("QIII", 3), ("QIV", 2)):
+                    quadrant_means[label] = (
+                        _finite(q_sum[code] / q_cnt[code]) if q_cnt[code] > 0 else None
+                    )
+                return (
+                    binned["centers"],
+                    binned["intensity"],
+                    binned["counts"],
+                    binned["candidate_counts"],
+                    quadrant_means,
+                    q_bounds,
+                )
         if q_mag is None:
             # Fast bounding-box pre-filter skips hypot & arctan2 on ~99% of detector pixels
             in_box = (np.abs(qx) <= q_max) & (np.abs(qy) <= q_max)
