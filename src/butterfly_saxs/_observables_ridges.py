@@ -1259,54 +1259,71 @@ def _azimuthal_peak_ridges(
     if diagnostics is not None:
         diagnostics.clear()
 
-    q_index_float = (
-        (q - q_min) / max(q_max - q_min, np.finfo(float).eps) * n_annuli
-    )
-    q_index = np.floor(np.where(np.isfinite(q_index_float), q_index_float, 0.0)).astype(np.int64)
-    q_index = np.clip(q_index, 0, n_annuli - 1)
-    angle_index_float = (angle + np.pi) / (2.0 * np.pi) * n_angle_bins
-    angle_index = np.floor(
-        np.where(np.isfinite(angle_index_float), angle_index_float, 0.0)
-    ).astype(np.int64)
-    angle_index = np.clip(angle_index, 0, n_angle_bins - 1)
-    candidate = (
-        np.isfinite(q)
-        & np.isfinite(angle)
-        & (q >= q_min)
-        & (q <= q_max)
-    )
-    selected = candidate & valid & np.isfinite(values)
-    selected_positions = np.flatnonzero(selected)
-    flat_candidate = q_index[candidate] * n_angle_bins + angle_index[candidate]
-    flat_selected = q_index[selected_positions] * n_angle_bins + angle_index[selected_positions]
-    total = n_annuli * n_angle_bins
-    candidate_counts = np.bincount(flat_candidate, minlength=total).reshape(n_annuli, n_angle_bins)
-    counts = np.bincount(flat_selected, minlength=total).reshape(n_annuli, n_angle_bins)
-    sums = np.bincount(
-        flat_selected,
-        weights=values[selected_positions],
-        minlength=total,
-    ).reshape(n_annuli, n_angle_bins)
-    if selected_positions.size:
-        bin_order = np.argsort(flat_selected, kind="stable")
-        sorted_selected_positions = selected_positions[bin_order]
+    from .compute import gpu_polar_bin_2d
+
+    geom_fp: str | None = None
+    if isinstance(qmap, Mapping):
+        raw_fp = qmap.get("fingerprint")
+        if not raw_fp and isinstance(qmap.get("metadata"), Mapping):
+            raw_fp = qmap["metadata"].get("fingerprint")
+        if isinstance(raw_fp, str) and raw_fp:
+            geom_fp = raw_fp
     else:
-        sorted_selected_positions = np.empty(0, dtype=np.intp)
+        raw_fp = getattr(qmap, "fingerprint", None)
+        if isinstance(raw_fp, str) and raw_fp:
+            geom_fp = raw_fp
+
+    polar = gpu_polar_bin_2d(
+        values,
+        q,
+        angle,
+        valid,
+        q_min=q_min,
+        q_max=q_max,
+        n_q=n_annuli,
+        n_angle=n_angle_bins,
+        geometry_fingerprint=geom_fp,
+    )
+    candidate_counts = polar["candidate_counts"]
+    counts = polar["counts"]
+    sums = polar["sums"]
+    profile = polar["profile"]
+    coverage = polar["coverage"]
+
     flat_counts = counts.ravel()
     bin_ends = np.cumsum(flat_counts)
     bin_starts = bin_ends - flat_counts
-    profile = np.divide(
-        sums,
-        counts,
-        out=np.full((n_annuli, n_angle_bins), np.nan, dtype=float),
-        where=counts > 0,
-    )
-    coverage = np.divide(
-        counts,
-        candidate_counts,
-        out=np.zeros_like(profile),
-        where=candidate_counts > 0,
-    )
+    _sorted_positions_cache: list[np.ndarray] = []
+
+    def _get_support_positions(flat_bin_idx: int) -> np.ndarray:
+        if not _sorted_positions_cache:
+            selected_mask = (
+                np.isfinite(q)
+                & np.isfinite(angle)
+                & (q >= q_min)
+                & (q <= q_max)
+                & valid
+                & np.isfinite(values)
+            )
+            sel_pos = np.flatnonzero(selected_mask)
+            if sel_pos.size:
+                q_span_local = max(q_max - q_min, np.finfo(float).eps)
+                qi_sel = np.clip(
+                    np.floor((q[sel_pos] - q_min) / q_span_local * n_annuli).astype(np.int64),
+                    0,
+                    n_annuli - 1,
+                )
+                ai_sel = np.clip(
+                    np.floor((angle[sel_pos] + np.pi) / (2.0 * np.pi) * n_angle_bins).astype(np.int64),
+                    0,
+                    n_angle_bins - 1,
+                )
+                flat_sel = qi_sel * n_angle_bins + ai_sel
+                order_sel = np.argsort(flat_sel, kind="stable")
+                _sorted_positions_cache.append(sel_pos[order_sel])
+            else:
+                _sorted_positions_cache.append(np.empty(0, dtype=np.intp))
+        return _sorted_positions_cache[0][bin_starts[flat_bin_idx] : bin_ends[flat_bin_idx]]
     annulus_candidate = np.sum(candidate_counts, axis=1)
     annulus_valid = np.sum(counts, axis=1)
     annulus_coverage = np.divide(
@@ -1447,7 +1464,7 @@ def _azimuthal_peak_ridges(
                 candidate_diag["reason"] = "below_snr_threshold"
                 continue
             flat_bin = annulus * n_angle_bins + index
-            support_positions = sorted_selected_positions[bin_starts[flat_bin] : bin_ends[flat_bin]]
+            support_positions = _get_support_positions(flat_bin)
             bin_values = np.asarray(values[support_positions], dtype=float)
             bin_values = bin_values[np.isfinite(bin_values)]
             excess = np.maximum(bin_values - baseline, 0.0)

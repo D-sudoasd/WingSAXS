@@ -2275,11 +2275,37 @@ def _with_beamstop_radius_px(config: Any, beamstop_radius_px: float | str | None
 
 
 def _can_pickle_for_process_pool(analyze_frame: Any, config: Any) -> bool:
+    import sys as _sys
+
+    # If the CLI adapter is in use while butterfly_saxs.cli.analyze_frame is
+    # monkeypatched (e.g. in unit tests), spawned processes would not inherit
+    # the monkeypatch; use ThreadPoolExecutor instead.
+    if type(analyze_frame).__name__ == "_BatchFrameAnalyzer":
+        cli_mod = _sys.modules.get("butterfly_saxs.cli")
+        if cli_mod is not None and getattr(cli_mod, "analyze_frame", None) is not None:
+            return False
     try:
         pickle.dumps((analyze_frame, config))
         return True
     except Exception:
         return False
+
+
+def _prefetch_frame_file(path: Path, *, max_bytes: int = 64 * 1024 * 1024) -> None:
+    """Read-only OS page-cache warmer used by warm_start lookahead I/O prefetch."""
+
+    try:
+        candidate = Path(path).expanduser()
+        if not candidate.is_file():
+            return
+        size = candidate.stat().st_size
+        if size <= 0 or size > max_bytes:
+            return
+        with candidate.open("rb") as handle:
+            while handle.read(1024 * 1024):
+                pass
+    except OSError:
+        return
 
 
 def _parallel_analyze_worker(
@@ -2335,7 +2361,7 @@ def run_batch(
     analyzer_identity: Any = None,
     restore_frame: Callable[[FrameRef, int], bool] | None = None,
     deduplicate_identical_frames: bool = False,
-    max_workers: int = 1,
+    max_workers: int | str = 1,
     beamstop_radius_px: float | str | None = None,
 ) -> BatchRunResult:
     """Analyze a sequence of frames with failure isolation and optional resume.
@@ -2368,7 +2394,14 @@ def run_batch(
         mode = strategy
     if mode not in {"independent", "warm_start"}:
         raise ValueError("mode must be 'independent' or 'warm_start'")
-    effective_workers = strict_int(max_workers, "max_workers", minimum=1)
+    from .compute import (
+        ENV_COMPUTE_BACKEND,
+        ENV_GPU_DEVICE,
+        resolve_workers,
+        worker_process_initializer,
+    )
+
+    effective_workers = resolve_workers(max_workers, allow_zero_auto=True)
     dedup_enabled = bool(deduplicate_identical_frames)
     if checkpoint is not None and checkpoint_path is not None and Path(checkpoint) != Path(checkpoint_path):
         raise ValueError("checkpoint and checkpoint_path refer to different files")
@@ -2767,17 +2800,23 @@ def run_batch(
                         first_index_for_hash[ph] = idx
 
         work_queue = [idx for idx in pending_indices if idx not in canonical_for_index]
-        executor_cls = (
-            ProcessPoolExecutor
-            if _can_pickle_for_process_pool(analyze_frame, config)
-            else ThreadPoolExecutor
-        )
-        max_in_flight = max(effective_workers * 4, 8)
+        use_process_pool = _can_pickle_for_process_pool(analyze_frame, config)
+        executor_cls = ProcessPoolExecutor if use_process_pool else ThreadPoolExecutor
+        pool_workers = max(1, min(effective_workers, max(1, len(work_queue))))
+        max_in_flight = max(pool_workers * 4, 8)
         completed_outcomes: dict[int, tuple[FrameFitResult, Any]] = {}
         next_emit_idx = 0
         queue_pos = 0
 
-        with executor_cls(max_workers=effective_workers) as executor:
+        executor_kwargs: dict[str, Any] = {"max_workers": pool_workers}
+        if use_process_pool:
+            executor_kwargs["initializer"] = worker_process_initializer
+            executor_kwargs["initargs"] = (
+                os.environ.get(ENV_COMPUTE_BACKEND),
+                os.environ.get(ENV_GPU_DEVICE),
+            )
+
+        with executor_cls(**executor_kwargs) as executor:
             in_flight: dict[Any, int] = {}
 
             def fill_window() -> None:
@@ -2946,117 +2985,157 @@ def run_batch(
     else:
         previous_result: Any = None
         previous_frame_key: str | None = None
-        for frame_index, frame in enumerate(refs):
-            if cancelled():
-                run.cancelled = True
-                emit_progress(len(run.frame_results), None)
-                mark_cancelled_tail(len(run.frame_results))
-                break
-            emit_progress(len(run.frame_results), None)
-            if cancelled():
-                run.cancelled = True
-                emit_progress(len(run.frame_results), None)
-                mark_cancelled_tail(len(run.frame_results))
-                break
-            item = restore_checkpoint_item(frame, frame_index)
-            if item is not None:
-                run.frame_results.append(item)
-                if dedup_enabled and item.pixel_sha256:
-                    remember_dedup_result(item.pixel_sha256, item, item.result)
-                if mode == "warm_start":
-                    seed = _warm_start_seed(item.result)
-                    if seed is not None:
-                        previous_result = seed
-                        previous_frame_key = frame.key
-                publish(item)
-                emit_progress(len(run.frame_results) - 1, item)
-                continue
+        prefetch_executor: Any = None
+        prefetch_futures: dict[int, Any] = {}
+        prefetch_lookahead = 2
+        if mode == "warm_start" and len(refs) > 1:
+            from concurrent.futures import ThreadPoolExecutor
 
-            initial = previous_result if mode == "warm_start" else None
-            lineage = previous_frame_key if mode == "warm_start" and previous_frame_key else None
-            started = __import__("time").perf_counter()
+            prefetch_executor = ThreadPoolExecutor(max_workers=2)
 
-            pixel_hash: str | None = None
-            if dedup_enabled:
-                pixel_hash = compute_frame_pixel_sha256(frame)
-                if pixel_hash is not None:
-                    dup_item = make_duplicate_item(
-                        frame, pixel_hash, lineage=lineage, started_t=started
+        def _schedule_prefetch(start_idx: int) -> None:
+            if prefetch_executor is None or cancelled():
+                return
+            end_idx = min(len(refs), start_idx + prefetch_lookahead)
+            for next_idx in range(start_idx, end_idx):
+                if next_idx in prefetch_futures:
+                    continue
+                target_ref = refs[next_idx]
+                if dedup_enabled:
+                    prefetch_futures[next_idx] = prefetch_executor.submit(
+                        compute_frame_pixel_sha256, target_ref
                     )
-                    if dup_item is not None:
-                        if mode == "warm_start":
-                            seed = _warm_start_seed(dup_item.result)
-                            if seed is not None:
-                                previous_result = seed
-                                previous_frame_key = frame.key
-                        run.frame_results.append(dup_item)
-                        publish(dup_item)
-                        run.processed_count = len(run.frame_results)
-                        emit_progress(len(run.frame_results) - 1, dup_item)
-                        if checkpoint_file is not None:
-                            save_checkpoint()
-                        continue
+                else:
+                    prefetch_futures[next_idx] = prefetch_executor.submit(
+                        _prefetch_frame_file, target_ref.path
+                    )
 
-            try:
-                result = _call_analyzer(
-                    analyze_frame,
-                    frame,
-                    initial,
-                    warm_start=mode == "warm_start",
-                    config=config,
-                )
-            except AnalysisCancelled:
-                run.cancelled = True
+        try:
+            for frame_index, frame in enumerate(refs):
+                if cancelled():
+                    run.cancelled = True
+                    emit_progress(len(run.frame_results), None)
+                    mark_cancelled_tail(len(run.frame_results))
+                    break
                 emit_progress(len(run.frame_results), None)
-                mark_cancelled_tail(len(run.frame_results))
-                break
-            except Exception as exc:
-                item = FrameFitResult(
-                    frame=frame,
-                    status="failed",
-                    error=f"{type(exc).__name__}: {exc}",
-                    traceback=traceback_module.format_exc(),
-                    warm_start_from=lineage,
-                    elapsed_s=__import__("time").perf_counter() - started,
-                    pixel_sha256=pixel_hash,
-                )
-                # Crucially, previous_result is unchanged.  A failed frame must
-                # never seed the next warm-start fit.
-            else:
-                result_status, quality_reason = _batch_result_status(result)
-                if dedup_enabled and pixel_hash is not None:
-                    result = _attach_dedup_metadata(
-                        result,
+                if cancelled():
+                    run.cancelled = True
+                    emit_progress(len(run.frame_results), None)
+                    mark_cancelled_tail(len(run.frame_results))
+                    break
+                _schedule_prefetch(frame_index + 1)
+                item = restore_checkpoint_item(frame, frame_index)
+                if item is not None:
+                    prefetch_futures.pop(frame_index, None)
+                    run.frame_results.append(item)
+                    if dedup_enabled and item.pixel_sha256:
+                        remember_dedup_result(item.pixel_sha256, item, item.result)
+                    if mode == "warm_start":
+                        seed = _warm_start_seed(item.result)
+                        if seed is not None:
+                            previous_result = seed
+                            previous_frame_key = frame.key
+                    publish(item)
+                    emit_progress(len(run.frame_results) - 1, item)
+                    continue
+
+                initial = previous_result if mode == "warm_start" else None
+                lineage = previous_frame_key if mode == "warm_start" and previous_frame_key else None
+                started = __import__("time").perf_counter()
+
+                pixel_hash: str | None = None
+                if dedup_enabled:
+                    pref_fut = prefetch_futures.pop(frame_index, None)
+                    if pref_fut is not None:
+                        try:
+                            pixel_hash = pref_fut.result()
+                        except Exception:
+                            pixel_hash = compute_frame_pixel_sha256(frame)
+                    else:
+                        pixel_hash = compute_frame_pixel_sha256(frame)
+                    if pixel_hash is not None:
+                        dup_item = make_duplicate_item(
+                            frame, pixel_hash, lineage=lineage, started_t=started
+                        )
+                        if dup_item is not None:
+                            if mode == "warm_start":
+                                seed = _warm_start_seed(dup_item.result)
+                                if seed is not None:
+                                    previous_result = seed
+                                    previous_frame_key = frame.key
+                            run.frame_results.append(dup_item)
+                            publish(dup_item)
+                            run.processed_count = len(run.frame_results)
+                            emit_progress(len(run.frame_results) - 1, dup_item)
+                            if checkpoint_file is not None:
+                                save_checkpoint()
+                            continue
+                else:
+                    prefetch_futures.pop(frame_index, None)
+
+                try:
+                    result = _call_analyzer(
+                        analyze_frame,
                         frame,
+                        initial,
+                        warm_start=mode == "warm_start",
+                        config=config,
+                    )
+                except AnalysisCancelled:
+                    run.cancelled = True
+                    emit_progress(len(run.frame_results), None)
+                    mark_cancelled_tail(len(run.frame_results))
+                    break
+                except Exception as exc:
+                    item = FrameFitResult(
+                        frame=frame,
+                        status="failed",
+                        error=f"{type(exc).__name__}: {exc}",
+                        traceback=traceback_module.format_exc(),
+                        warm_start_from=lineage,
+                        elapsed_s=__import__("time").perf_counter() - started,
+                        pixel_sha256=pixel_hash,
+                    )
+                    # Crucially, previous_result is unchanged.  A failed frame must
+                    # never seed the next warm-start fit.
+                else:
+                    result_status, quality_reason = _batch_result_status(result)
+                    if dedup_enabled and pixel_hash is not None:
+                        result = _attach_dedup_metadata(
+                            result,
+                            frame,
+                            is_duplicate_frame=False,
+                            duplicate_of_frame_id=None,
+                            pixel_sha256=pixel_hash,
+                        )
+                    item = FrameFitResult(
+                        frame=frame,
+                        result=result,
+                        status=result_status,
+                        error=quality_reason if result_status == "failed" else None,
+                        diagnostic=quality_reason if result_status == "warning" else None,
+                        warm_start_from=lineage,
+                        elapsed_s=__import__("time").perf_counter() - started,
                         is_duplicate_frame=False,
                         duplicate_of_frame_id=None,
                         pixel_sha256=pixel_hash,
                     )
-                item = FrameFitResult(
-                    frame=frame,
-                    result=result,
-                    status=result_status,
-                    error=quality_reason if result_status == "failed" else None,
-                    diagnostic=quality_reason if result_status == "warning" else None,
-                    warm_start_from=lineage,
-                    elapsed_s=__import__("time").perf_counter() - started,
-                    is_duplicate_frame=False,
-                    duplicate_of_frame_id=None,
-                    pixel_sha256=pixel_hash,
-                )
-                if dedup_enabled:
-                    remember_dedup_result(pixel_hash, item, result)
-                if mode == "warm_start":
-                    seed = _warm_start_seed(result)
-                    if seed is not None:
-                        previous_result = seed
-                        previous_frame_key = frame.key
-            run.frame_results.append(item)
-            publish(item)
-            run.processed_count = len(run.frame_results)
-            emit_progress(len(run.frame_results) - 1, item)
-            if checkpoint_file is not None:
-                save_checkpoint()
+                    if dedup_enabled:
+                        remember_dedup_result(pixel_hash, item, result)
+                    if mode == "warm_start":
+                        seed = _warm_start_seed(result)
+                        if seed is not None:
+                            previous_result = seed
+                            previous_frame_key = frame.key
+                run.frame_results.append(item)
+                publish(item)
+                run.processed_count = len(run.frame_results)
+                emit_progress(len(run.frame_results) - 1, item)
+                if checkpoint_file is not None:
+                    save_checkpoint()
+        finally:
+            if prefetch_executor is not None:
+                prefetch_executor.shutdown(wait=False, cancel_futures=True)
 
     run.processed_count = sum(item.status != "skipped" for item in run.frame_results)
     run.elapsed_s = __import__("time").perf_counter() - started_batch

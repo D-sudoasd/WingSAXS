@@ -150,48 +150,37 @@ def measure_density2d_profile(
         except (TypeError, ValueError) as exc:
             raise ValueError("valid_mask must broadcast to the image shape") from exc
 
-    q_radius = np.hypot(qx_map, qy_map)
-    angle = np.mod(np.degrees(np.arctan2(qy_map, qx_map)), 360.0)
-    finite_geometry = np.isfinite(qx_map) & np.isfinite(qy_map) & np.isfinite(q_radius)
-    in_window = (q_radius >= q_min) & (q_radius <= q_max)
-    in_sector = np.abs(_circular_distance_deg(angle, center % 360.0)) <= half_width
-    zero_q_in_window = finite_geometry & (q_radius == 0.0) & (q_min <= 0.0 <= q_max)
-    # q=0 has no defined azimuth, so assigning it to one selected sector would
-    # introduce an orientation-dependent direct-beam contribution.
-    geometry = finite_geometry & (q_radius > 0.0) & in_window & in_sector
-    if not np.any(geometry):
+    from .compute import gpu_bin_sector_profile
+
+    binned = gpu_bin_sector_profile(
+        image,
+        qx_map,
+        qy_map,
+        q_min=q_min,
+        q_max=q_max,
+        azimuth_center_deg=center,
+        azimuth_half_width_deg=half_width,
+        n_q=n_q,
+        valid_mask=usable,
+    )
+    bin_flags = binned["flags"]
+    if not bin_flags["has_geometry"]:
         raise ValueError("selected q window and angular sector contain no finite q-map pixels")
 
-    edges = np.linspace(q_min, q_max, n_q + 1, dtype=float)
-    q_centers = 0.5 * (edges[:-1] + edges[1:])
-    radial_bin = np.searchsorted(edges, q_radius[geometry], side="right") - 1
-    radial_bin = np.clip(radial_bin, 0, n_q - 1)
-    geometry_counts = np.bincount(radial_bin, minlength=n_q).astype(np.int64)
-
-    selected_rows, selected_cols = np.nonzero(geometry)
-    measured_values = image[selected_rows, selected_cols]
-    measured = usable[selected_rows, selected_cols] & np.isfinite(measured_values)
-    counts = np.bincount(radial_bin[measured], minlength=n_q).astype(np.int64)
-    sums = np.bincount(
-        radial_bin[measured], weights=measured_values[measured], minlength=n_q
-    ).astype(float)
-    intensity = np.full(n_q, np.nan, dtype=float)
-    np.divide(sums, counts, out=intensity, where=counts > 0)
-    coverage = np.divide(
-        counts,
-        geometry_counts,
-        out=np.zeros(n_q, dtype=float),
-        where=geometry_counts > 0,
-    )
+    q_centers = binned["q"]
+    geometry_counts = binned["geometry_counts"]
+    counts = binned["counts"]
+    intensity = binned["intensity"]
+    coverage = binned["coverage"]
 
     flags: list[str] = []
-    if np.any(zero_q_in_window):
+    if bin_flags["zero_q_in_window"]:
         flags.append("zero_q_pixels_excluded_due_to_undefined_azimuth")
-    if np.any(~usable[selected_rows, selected_cols]):
+    if bin_flags["masked_in_sector"]:
         flags.append("masked_pixels_in_selected_sector")
-    if np.any(~np.isfinite(measured_values)):
+    if bin_flags["nonfinite_in_sector"]:
         flags.append("nonfinite_intensity_in_selected_sector")
-    if not np.any(measured):
+    if not bin_flags["has_measured"]:
         flags.append("no_measured_pixels_in_selected_sector")
     return Density2DProfile(
         q=q_centers,

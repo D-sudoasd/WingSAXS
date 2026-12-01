@@ -500,7 +500,7 @@ $projectRoot = (Get-Location).Path
 ```
 
 - `--deduplicate-frames`：按解码像素数组 SHA-256 精确识别完全相同的重复/冻结帧，复用首次计算结果并记录 `is_duplicate_frame`、`duplicate_of_frame_id` 与 `pixel_sha256`；每帧原始位置与身份全部保留，绝不对不同帧插值或用前一帧替代失败帧。
-- `--workers <N>`（映射到 `max_workers`）：`batch` 在 `mode=independent` 下并行处理独立帧（`warm_start` 自动回退顺序执行），`campaign` 并行执行多个独立样品，输出顺序保持确定性。
+- `--workers <N|auto>`（别名 `--max-workers`，映射到 `max_workers`）：`batch` 与 `campaign` CLI 默认使用 `auto` 自动匹配物理 CPU 核心数（并在子进程内强制单线程 BLAS 护栏 `OMP/MKL/OPENBLAS/NUMEXPR_NUM_THREADS=1` 避免线程过度竞争）；`batch` 在 `mode=independent` 下并行处理独立帧，`warm_start` 保持严格顺序拟合的同时开启 CPU I/O 预取与 GPU 计算重叠；Python API 显式传入 `max_workers=1` 时仍严格为单进程。
 - Python API `butterfly_saxs.sequence_diagnostics.diagnose_sequence` 可对整条序列进行只读异常审计（重复帧、时间步长突变、轴比塌缩、q 边界命中、正交翻转与覆盖率跌落）。
 
 ### 11.4 多样品活动 `bsaxs campaign`、期刊复合图与跨样品对比
@@ -509,7 +509,7 @@ $projectRoot = (Get-Location).Path
 
 ```powershell
 .\.venv-project\Scripts\bsaxs.exe campaign --config campaign.toml `
-  -o results\campaign --workers 4 --deduplicate-frames `
+  -o results\campaign --workers auto --deduplicate-frames `
   --beamstop-radius-px auto --report --journal-style nature
 ```
 
@@ -521,3 +521,19 @@ $projectRoot = (Get-Location).Path
 
 - `--journal-style` 支持 `default`、`nature`、`nature_comm`、`science`、`macromolecules`。
 - 绘图与对比层（`journal_style`、`composite_figures`、`comparison_report`）严格无 Qt 且不依赖 `matplotlib.pyplot`，自动处理防重叠 `asinh`/`log` 色条刻度与跨 `0°/360°` 环绕射线角，支持 6 面板 183 mm Nature 单样品物理总览图（导出 PDF/SVG/600 dpi PNG + Source Data CSV + SHA-256 清单），以及按匹配时间锚点（`target_time_h`）进行的跨温度/跨重复动力学与 Arrhenius 汇总（标定强度与原始计数严格隔离，direct 与 Kratky 渠道分列）。
+
+### 11.5 GPU 与多核 CPU 加速（统一环境变量与诊断）
+
+WingSAXS 在不改变任何科学语义与导出契约的前提下，默认自动启用独立 GPU 加速（`density2d`、`azimuthal_analysis`、`annular_trace` 极坐标二维分箱、`sector_peaks` 多扇区并行分箱与 `pyFAI` OpenCL 积分）及多核 CPU 批处理：
+
+- 统一环境变量：
+  - `SAXS_COMPUTE_BACKEND=auto|gpu|cuda|opencl|cpu`（默认 `auto`；CLI 可用 `--compute` 覆盖）
+  - `SAXS_GPU_DEVICE=auto|<platform>:<device>|<cuda_idx>|<name_substr>`（默认 `auto`；CLI 可用 `--gpu-device` 覆盖）
+  - `SAXS_WORKERS=auto|<int>`（默认 `auto`；CLI 可用 `--workers` / `--max-workers` 覆盖）
+- 独立显卡优先与 Blackwell（RTX 5060 Ti `sm_120`）前向兼容：自动探测按 `cupy` → `torch.cuda`（带实时核函数冒烟检验）→ `pyopencl`（NVIDIA 驱动 JIT，开箱支持 GTX 1070 与 RTX 5060 Ti `sm_120`）→ `numpy` CPU 顺序回退，且严格将独立 NVIDIA 显卡排在核显（如 AMD `gfx1036` 1-CU、Intel UHD/Iris）之上，`auto` 模式绝不会误选核显。
+- 诊断与实时测速：
+
+```powershell
+bsaxs-doctor --benchmark
+bsaxs doctor --json --benchmark
+```

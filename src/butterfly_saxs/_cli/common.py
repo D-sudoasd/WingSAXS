@@ -24,6 +24,7 @@ _WORKFLOW_PRESETS = ("annular", "curvature", "sector", "butterfly_pub")
 _JOURNAL_STYLES = ("default", "nature", "nature_comm", "science", "macromolecules")
 _BRIGHT_AXIS_CONVENTIONS = ("draw", "reference")
 _INTENSITY_MODES = ("calibrated", "raw")
+_COMPUTE_BACKENDS = ("auto", "gpu", "opencl", "cuda", "cpu")
 _REPORT_FORMATS = ("png", "svg", "pdf", "tiff")
 _REPORT_DEFAULT_FORMATS = ("png", "svg", "pdf")
 _REPORT_MAX_GRID_CELLS = 1_000_000
@@ -122,6 +123,38 @@ def parse_beamstop_radius(value: str) -> float | str:
             "beamstop-radius-px 必须是非负有限数值（像素）或 auto"
         )
     return parsed
+
+
+def parse_workers(value: str) -> int | str:
+    """Parse ``--workers`` / ``--max-workers`` as a positive integer (>= 1) or ``'auto'``."""
+
+    text = str(value).strip()
+    if text.lower() == "auto":
+        return "auto"
+    try:
+        parsed = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("workers 必须是大于等于 1 的整数或 auto") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("workers 必须至少为 1 或 auto")
+    return parsed
+
+
+def add_compute_options(parser: argparse.ArgumentParser) -> None:
+    """Add shared ``--compute`` and ``--gpu-device`` accelerator flags."""
+
+    parser.add_argument(
+        "--compute",
+        choices=_COMPUTE_BACKENDS,
+        default=None,
+        help="计算后端（auto/gpu/opencl/cuda/cpu；默认遵循 SAXS_COMPUTE_BACKEND 或 auto）",
+    )
+    parser.add_argument(
+        "--gpu-device",
+        default=None,
+        metavar="SPEC",
+        help="GPU 设备选择器（auto、<platform>:<device>、<cuda_idx> 或名称子串；默认遵循 SAXS_GPU_DEVICE 或 auto）",
+    )
 
 
 def filter_supported_kwargs(

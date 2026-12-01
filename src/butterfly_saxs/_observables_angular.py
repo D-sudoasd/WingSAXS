@@ -48,15 +48,41 @@ def measure_angular_spectrum(
     values, q, angle, valid = _extract_maps(frame, qmap, mask)
     q_unit = _q_unit(qmap)
     q_min, q_max = _q_limits(q, q_window, q_range)
-    candidate = np.isfinite(values) & np.isfinite(q) & (q >= q_min) & (q <= q_max)
-    selected = candidate & valid
     n_bins = int(n_bins)
     edges = np.linspace(-np.pi, np.pi, n_bins + 1)
     centres = 0.5 * (edges[:-1] + edges[1:])
-    idx_all = np.clip(np.digitize(angle[candidate], edges, right=False) - 1, 0, n_bins - 1)
-    idx_valid = np.clip(np.digitize(angle[selected], edges, right=False) - 1, 0, n_bins - 1)
-    candidate_counts = np.bincount(idx_all, minlength=n_bins).astype(int)
-    profile, counts = _bin_mean(values[selected], idx_valid, n_bins, statistic)
+
+    from .compute import gpu_polar_bin_2d, resolve_compute_policy
+
+    policy = resolve_compute_policy()
+    if policy.uses_gpu and values.size >= policy.min_pixels:
+        # Match measure_angular_spectrum's exact candidate semantics
+        # (candidate = finite(values) & finite(q) & q in [q_min, q_max]).
+        finite_values_mask = np.isfinite(values)
+        q_for_bin = np.where(finite_values_mask, q, np.nan)
+        polar = gpu_polar_bin_2d(
+            values,
+            q_for_bin,
+            angle,
+            valid,
+            q_min=q_min,
+            q_max=q_max,
+            n_q=1,
+            n_angle=n_bins,
+        )
+        candidate_counts = polar["candidate_counts"][0].astype(int)
+        counts = polar["counts"][0].astype(int)
+        if statistic == "sum":
+            profile = np.where(counts > 0, polar["sums"][0], np.nan).astype(float)
+        else:
+            profile = np.asarray(polar["profile"][0], dtype=float)
+    else:
+        candidate = np.isfinite(values) & np.isfinite(q) & (q >= q_min) & (q <= q_max)
+        selected = candidate & valid
+        idx_all = np.clip(np.digitize(angle[candidate], edges, right=False) - 1, 0, n_bins - 1)
+        idx_valid = np.clip(np.digitize(angle[selected], edges, right=False) - 1, 0, n_bins - 1)
+        candidate_counts = np.bincount(idx_all, minlength=n_bins).astype(int)
+        profile, counts = _bin_mean(values[selected], idx_valid, n_bins, statistic)
     if smooth_sigma:
         profile = _smooth_supported_angular_profile(profile, counts > 0, sigma=float(smooth_sigma))
     coverage = np.divide(counts, candidate_counts, out=np.zeros(n_bins, dtype=float), where=candidate_counts > 0)

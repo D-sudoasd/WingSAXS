@@ -40,6 +40,7 @@ _UI_MODULES: tuple[tuple[str, str, str], ...] = (
 )
 _OPTIONAL_MODULES: tuple[tuple[str, str, str], ...] = (
     ("h5py (HDF5)", "h5py", "h5py"),
+    ("PyOpenCL (GPU)", "pyopencl", "pyopencl"),
 )
 
 
@@ -351,6 +352,140 @@ def _repair_command(cwd: Path | None = None) -> str:
     )
 
 
+def _collect_compute_checks(
+    *,
+    compute_backend: str | None = None,
+    gpu_device: str | None = None,
+) -> tuple[list[DiagnosticCheck], dict[str, Any]]:
+    """Build non-blocking CPU/GPU/OpenCL/CUDA/RTX 5060 Ti readiness checks."""
+
+    from .compute import detect_compute_capabilities, resolve_compute_policy
+
+    caps = detect_compute_capabilities()
+    policy = resolve_compute_policy(backend=compute_backend, device=gpu_device, capabilities=caps)
+    checks: list[DiagnosticCheck] = [
+        DiagnosticCheck(
+            name="CPU Cores",
+            category="compute",
+            required=False,
+            ok=caps.physical_cores >= 1,
+            detail=(
+                f"{caps.physical_cores} physical / {caps.logical_cores} logical cores "
+                f"(auto workers={policy.workers}, model={caps.cpu_model})"
+            ),
+        )
+    ]
+
+    sel_ocl = caps.selected_opencl_device
+    if sel_ocl is not None:
+        ocl_detail = (
+            f"{sel_ocl.name} [{sel_ocl.selector}] on {sel_ocl.platform_name} "
+            f"({sel_ocl.compute_units} CU, {sel_ocl.memory_mb} MB, "
+            f"FP64={sel_ocl.fp64}, driver={sel_ocl.driver_version or 'unknown'})"
+        )
+        checks.append(
+            DiagnosticCheck(
+                name="OpenCL Discrete GPU",
+                category="compute",
+                required=False,
+                ok=True,
+                detail=ocl_detail,
+            )
+        )
+    else:
+        checks.append(
+            DiagnosticCheck(
+                name="OpenCL Discrete GPU",
+                category="compute",
+                required=False,
+                ok=False,
+                detail=caps.pyopencl_error or "no discrete OpenCL GPU detected (CPU fallback active)",
+                remediation='Install GPU extra: python -m pip install -e ".[gpu]"',
+            )
+        )
+
+    if caps.rejected_igpu_devices:
+        igpu_names = ", ".join(f"{d.name} [{d.selector}] ({d.compute_units} CU)" for d in caps.rejected_igpu_devices)
+        if sel_ocl is not None and sel_ocl.is_discrete:
+            priority_ok = True
+            priority_detail = (
+                f"discrete {sel_ocl.name} [{sel_ocl.selector}] strictly prioritized over "
+                f"integrated GPU(s): {igpu_names}"
+            )
+        else:
+            priority_ok = True
+            priority_detail = (
+                f"integrated GPU(s) excluded from auto-selection: {igpu_names} "
+                "(CPU fallback used when no discrete GPU is present)"
+            )
+        checks.append(
+            DiagnosticCheck(
+                name="Multi-GPU Discrete Priority",
+                category="compute",
+                required=False,
+                ok=priority_ok,
+                detail=priority_detail,
+            )
+        )
+
+    cuda_ok = bool(caps.cupy_usable or caps.torch_cuda_usable)
+    cuda_parts: list[str] = []
+    if caps.cupy_usable:
+        names = ", ".join(d.name for d in caps.cupy_devices) or "CUDA"
+        cuda_parts.append(f"CuPy {caps.cupy_version} usable ({names})")
+    elif caps.cupy_available:
+        cuda_parts.append(f"CuPy {caps.cupy_version} unavailable ({caps.cupy_error})")
+    else:
+        cuda_parts.append("CuPy not installed")
+    if caps.torch_cuda_usable:
+        names = ", ".join(d.name for d in caps.torch_devices) or "CUDA"
+        cuda_parts.append(f"PyTorch {caps.torch_version} CUDA {caps.torch_cuda_version} usable ({names})")
+    elif caps.torch_available:
+        cuda_parts.append(f"PyTorch {caps.torch_version} ({caps.torch_error or 'CPU-only'})")
+    else:
+        cuda_parts.append("PyTorch not installed")
+    checks.append(
+        DiagnosticCheck(
+            name="CUDA Runtime (CuPy / PyTorch)",
+            category="compute",
+            required=False,
+            ok=cuda_ok,
+            detail="; ".join(cuda_parts),
+            remediation="Optional: install cupy-cuda12x/13x or PyTorch cu128+ for native CUDA (PyOpenCL GPU remains active).",
+        )
+    )
+
+    checks.append(
+        DiagnosticCheck(
+            name="RTX 5060 Ti (sm_120) Readiness",
+            category="compute",
+            required=False,
+            ok=caps.blackwell_sm120_ready,
+            detail=" | ".join(caps.blackwell_readiness_notes),
+            remediation='Install pyopencl (pip install -e ".[gpu]") for day-1 NVIDIA Blackwell driver JIT.',
+        )
+    )
+
+    checks.append(
+        DiagnosticCheck(
+            name="pyFAI OpenCL Integration",
+            category="compute",
+            required=False,
+            ok=caps.pyfai_opencl_available,
+            detail=(
+                f"pyFAI {caps.pyfai_version} OpenCL ready on {sel_ocl.name} [{sel_ocl.selector}]"
+                if caps.pyfai_opencl_available and sel_ocl is not None
+                else f"pyFAI {caps.pyfai_version or 'unavailable'} using Cython CPU fallback"
+            ),
+        )
+    )
+
+    return checks, {
+        "capabilities": caps.to_dict(),
+        "policy": policy.to_dict(),
+    }
+
+
 def collect_diagnostics(
     *,
     require_ui: bool = False,
@@ -358,6 +493,11 @@ def collect_diagnostics(
     version_getter: Callable[[str], str] = importlib.metadata.version,
     version_info: Sequence[int] | None = None,
     cwd: str | os.PathLike[str] | None = None,
+    include_compute: bool | None = None,
+    benchmark: bool = False,
+    benchmark_shape: tuple[int, int] = (1024, 1024),
+    compute_backend: str | None = None,
+    gpu_device: str | None = None,
 ) -> dict[str, Any]:
     """Collect deterministic environment checks without starting Qt."""
 
@@ -442,8 +582,38 @@ def collect_diagnostics(
             )
         )
 
+    probe_compute = (importer is importlib.import_module) if include_compute is None else bool(include_compute)
+    compute_summary: dict[str, Any] | None = None
+    if probe_compute:
+        try:
+            compute_checks, compute_summary = _collect_compute_checks(
+                compute_backend=compute_backend,
+                gpu_device=gpu_device,
+            )
+            checks.extend(compute_checks)
+        except Exception as exc:  # noqa: BLE001 - compute diagnostics must never crash doctor
+            checks.append(
+                DiagnosticCheck(
+                    name="Compute Probe",
+                    category="compute",
+                    required=False,
+                    ok=False,
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
+            )
+
+    benchmark_summary: dict[str, Any] | None = None
+    if benchmark:
+        from .compute import run_compute_benchmark
+
+        benchmark_summary = run_compute_benchmark(
+            shape=benchmark_shape,
+            backend=compute_backend,
+            device=gpu_device,
+        )
+
     required_failures = [check for check in checks if check.required and not check.ok]
-    return {
+    report: dict[str, Any] = {
         "schema_version": 1,
         "ready": not required_failures,
         "require_ui": bool(require_ui),
@@ -470,6 +640,11 @@ def collect_diagnostics(
         "required_failures": [check.name for check in required_failures],
         "repair_command": _repair_command(root),
     }
+    if compute_summary is not None:
+        report["compute"] = compute_summary
+    if benchmark_summary is not None:
+        report["benchmark"] = benchmark_summary
+    return report
 
 
 def _format_text(report: dict[str, Any]) -> str:
@@ -492,6 +667,26 @@ def _format_text(report: dict[str, Any]) -> str:
             f"[{marker}] {check['name']} ({check['category']}, {requirement}): "
             f"{check['detail']}"
         )
+    bench = report.get("benchmark")
+    if isinstance(bench, dict) and isinstance(bench.get("benchmarks"), dict):
+        shape = bench.get("shape", [])
+        policy = bench.get("policy", {})
+        sel = policy.get("selected_device") if isinstance(policy, dict) else None
+        dev_label = sel.get("name") if isinstance(sel, dict) else "CPU"
+        lines.extend(
+            [
+                "",
+                f"Live 2D SAXS Benchmark ({shape[0]}x{shape[1] if len(shape) > 1 else ''}, device={dev_label}):",
+            ]
+        )
+        for name, metrics in bench["benchmarks"].items():
+            lines.append(
+                f"  - {name}: CPU={metrics['cpu_ms']:.2f} ms | "
+                f"GPU={metrics['gpu_ms']:.2f} ms | "
+                f"speedup={metrics['speedup']:.2f}x | "
+                f"max_abs_diff={metrics['max_abs_diff']} | "
+                f"backend={metrics['backend_used']}"
+            )
     if not report["ready"]:
         lines.extend(
             [
@@ -503,12 +698,25 @@ def _format_text(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _parse_benchmark_shape(value: str) -> tuple[int, int]:
+    parts = [p for p in str(value).replace("×", "x").replace(",", "x").split("x") if p]
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError("benchmark shape must be HxW, e.g. 1024x1024")
+    try:
+        h, w = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("benchmark shape must be HxW integers") from exc
+    if h < 16 or w < 16:
+        raise argparse.ArgumentTypeError("benchmark shape dimensions must be >= 16")
+    return (h, w)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bsaxs-doctor",
         description=(
-            "Check the supported Python version and WingSAXS dependencies "
-            "without opening the GUI."
+            "Check the supported Python version, WingSAXS dependencies, "
+            "and CPU/GPU compute readiness without opening the GUI."
         ),
     )
     parser.add_argument(
@@ -526,12 +734,44 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print nothing; communicate readiness through the exit code.",
     )
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="Run live GPU vs CPU 2D SAXS compute benchmarks and parity checks.",
+    )
+    parser.add_argument(
+        "--benchmark-shape",
+        type=_parse_benchmark_shape,
+        default=(1024, 1024),
+        metavar="HxW",
+        help="Synthetic detector shape for --benchmark (default 1024x1024).",
+    )
+    parser.add_argument(
+        "--compute",
+        choices=("auto", "gpu", "opencl", "cuda", "cpu"),
+        default=None,
+        help="Override compute backend for diagnostics/benchmark.",
+    )
+    parser.add_argument(
+        "--gpu-device",
+        default=None,
+        metavar="SPEC",
+        help="Override GPU device selector (auto, <plat>:<dev>, <idx>, or name substring).",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     options = build_parser().parse_args(list(argv) if argv is not None else None)
-    report = collect_diagnostics(require_ui=options.require_ui)
+    collect_kwargs: dict[str, Any] = {"require_ui": options.require_ui}
+    if options.benchmark:
+        collect_kwargs["benchmark"] = True
+        collect_kwargs["benchmark_shape"] = options.benchmark_shape
+    if options.compute is not None:
+        collect_kwargs["compute_backend"] = options.compute
+    if options.gpu_device is not None:
+        collect_kwargs["gpu_device"] = options.gpu_device
+    report = collect_diagnostics(**collect_kwargs)
     if not options.quiet:
         if options.json:
             print(json.dumps(report, ensure_ascii=True, indent=2, allow_nan=False))

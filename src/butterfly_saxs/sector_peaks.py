@@ -852,17 +852,27 @@ def measure_sector_peaks(
     unique_centres, unique_indices = np.unique(np.round(centres, decimals=12), return_index=True)
     centres = centres[np.sort(unique_indices)]
 
+    from .compute import gpu_bin_multi_sector_profiles
+
+    multi_sector = gpu_bin_multi_sector_profiles(
+        q_values,
+        angle_values,
+        image_values,
+        finite_intensity,
+        q_edges=q_edges,
+        sector_centers_deg=centres,
+        sector_width_deg=width,
+    )
+    all_geometry_counts = multi_sector["geometry_counts"]
+    all_raw_counts = multi_sector["raw_counts"]
+    all_raw_sums = multi_sector["raw_sums"]
+
     sectors: list[dict[str, Any]] = []
     for sector_index, centre in enumerate(centres):
         raise_if_cancelled(cancel_event, f"sector-peaks:sector-{sector_index}")
-        geometric = _angle_delta_deg(angle_values, float(centre)) <= 0.5 * width + 1e-12
-        geometry_q = bin_values[geometric]
-        geometry_count = np.bincount(geometry_q, minlength=n_bins).astype(np.int64)
-        measured = geometric & finite_intensity
-        measured_q = bin_values[measured]
-        measured_i = image_values[measured]
-        raw_sum = np.bincount(measured_q, weights=measured_i, minlength=n_bins).astype(float)
-        raw_count = np.bincount(measured_q, minlength=n_bins).astype(np.int64)
+        geometry_count = all_geometry_counts[sector_index]
+        raw_sum = all_raw_sums[sector_index]
+        raw_count = all_raw_counts[sector_index]
         raw_mean = np.full(n_bins, np.nan, dtype=float)
         np.divide(raw_sum, raw_count, out=raw_mean, where=raw_count > 0)
         coverage = np.divide(raw_count, geometry_count, out=np.zeros(n_bins, dtype=float), where=geometry_count > 0)
@@ -873,6 +883,17 @@ def measure_sector_peaks(
         )
         smooth = _smooth_supported(raw_mean, supported_bins, float(settings["smoothing_sigma_bins"]))
 
+        if np.any(supported_bins):
+            measured = (_angle_delta_deg(angle_values, float(centre)) <= 0.5 * width + 1e-12) & finite_intensity
+            m_q = q_values[measured]
+            m_i = image_values[measured]
+            m_qx = qx_values[measured]
+            m_qy = qy_values[measured]
+            m_idx = window_indices[measured]
+        else:
+            m_q = m_i = m_qx = m_qy = np.empty(0, dtype=float)
+            m_idx = np.empty(0, dtype=window_indices.dtype)
+
         candidates, selected, reason, noise = _detect_candidates(
             q_edges=q_edges,
             q_centers=q_centers,
@@ -881,11 +902,11 @@ def measure_sector_peaks(
             coverage=coverage,
             smooth=smooth,
             options=settings,
-            q_values=q_values[measured],
-            intensity_values=image_values[measured],
-            qx_values=qx_values[measured],
-            qy_values=qy_values[measured],
-            original_indices=window_indices[measured],
+            q_values=m_q,
+            intensity_values=m_i,
+            qx_values=m_qx,
+            qy_values=m_qy,
+            original_indices=m_idx,
             image_shape=shape,
         )
         if selected is not None:
