@@ -1398,8 +1398,18 @@ def _extract_hdf5_source_provenance(
             meta_json.get("intensity_unit", meta_json.get("units"))
         )
     schema = _decode_h5_text(
-        meta_json.get("schema", file_attrs.get("SAXSAbsSchema", file_attrs.get("schema")))
+        meta_json.get(
+            "schema",
+            meta_json.get(
+                "schema_version",
+                file_attrs.get("SAXSAbsSchema", file_attrs.get("schema")),
+            ),
+        )
     )
+    if schema is None:
+        entry_node = handle.get("entry")
+        if entry_node is not None and hasattr(entry_node, "attrs"):
+            schema = _decode_h5_text(entry_node.attrs.get("schema"))
     deferred: list[str] = []
 
     def _check_deferred_mapping(mapping: Mapping[str, Any]) -> None:
@@ -1427,7 +1437,12 @@ def _extract_hdf5_source_provenance(
 
     if meta_json:
         _check_deferred_mapping(meta_json)
-        for sub_key in ("corrections", "source_intensity", "calibration"):
+        for sub_key in (
+            "corrections_applied_in_image",
+            "corrections",
+            "source_intensity",
+            "calibration",
+        ):
             sub = meta_json.get(sub_key)
             if isinstance(sub, Mapping):
                 _check_deferred_mapping(sub)
@@ -1440,8 +1455,16 @@ def _extract_hdf5_source_provenance(
         abs_flag = _is_abs_calibrated_unit(intensity_unit)
         if abs_flag is not None:
             provenance["abs_calibrated"] = abs_flag
-    for key in ("uncertainty_status", "expanded_u_status", "image_type"):
+    unc_sub = meta_json.get("uncertainty")
+    unc_map = unc_sub if isinstance(unc_sub, Mapping) else {}
+    for key, nested_key in (
+        ("uncertainty_status", "status"),
+        ("expanded_u_status", "expanded_status"),
+        ("image_type", None),
+    ):
         val = _decode_h5_text(meta_json.get(key))
+        if val is None and nested_key is not None:
+            val = _decode_h5_text(unc_map.get(nested_key))
         if val is not None:
             provenance[key] = val
     if deferred:

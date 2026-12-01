@@ -134,6 +134,43 @@ def test_abssaxs_nexus_h5_auto_dataset_uncertainty_and_provenance(
     assert loaded_sig.metadata["dataset_discovery"] == "nexus_signal"
     assert loaded_sig.uncertainty_source == "entry/data/uncertainty/statistical"
 
+    # Real AbsSAXS BL19B2 metadata_json nests deferred flags under corrections_applied_in_image
+    # and uncertainty status under uncertainty.{status,expanded_status}.
+    h5_nested = tmp_path / "abssaxs_nested_bl19b2.h5"
+    with h5py.File(h5_nested, "w") as handle:
+        entry = handle.create_group("entry")
+        entry.attrs["NX_class"] = "NXentry"
+        entry.attrs["schema"] = "saxsabs.bl19b2.abs2d.v4"
+        data_grp = entry.create_group("data")
+        data_grp.attrs["NX_class"] = "NXdata"
+        data_grp.attrs["signal"] = "I_abs_2d"
+        ds = data_grp.create_dataset("I_abs_2d", data=img.astype(np.float64))
+        ds.attrs["units"] = "cm^-1"
+        unc_grp = data_grp.create_group("uncertainty")
+        unc_grp.create_dataset("statistical", data=sigma.astype(np.float64))
+        entry.create_dataset(
+            "metadata_json",
+            data=json.dumps(
+                {
+                    "intensity_unit": "cm^-1",
+                    "corrections_applied_in_image": {
+                        "dark": True,
+                        "solid_angle": False,
+                        "polarization": False,
+                    },
+                    "uncertainty": {
+                        "status": "partial",
+                        "expanded_status": "unavailable",
+                    },
+                }
+            ),
+        )
+    loaded_nested = load_image(h5_nested, uncertainty_dataset="auto")
+    assert loaded_nested.metadata["deferred_2d_corrections"] == ["solid_angle", "polarization"]
+    assert loaded_nested.metadata["source_provenance"]["schema"] == "saxsabs.bl19b2.abs2d.v4"
+    assert loaded_nested.metadata["source_provenance"]["uncertainty_status"] == "partial"
+    assert loaded_nested.metadata["source_provenance"]["expanded_u_status"] == "unavailable"
+
     # Ambiguous multi-NXdata HDF5 without @default still fails closed
     ambig = tmp_path / "ambiguous_nexus.h5"
     with h5py.File(ambig, "w") as handle:
