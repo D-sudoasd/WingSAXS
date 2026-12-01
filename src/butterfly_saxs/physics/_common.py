@@ -421,10 +421,16 @@ def _bin_azimuthal_from_2d(
         q_min, q_max = _validate_q_window(q_window)
         q_bounds: tuple[float | None, float | None] = (q_min, q_max)
         if q_mag is None and chi_deg is None and geometry is None:
-            from ..compute import gpu_bin_azimuthal_profile, resolve_compute_policy
+            from ..compute import (
+                _decide_gpu_dispatch,
+                gpu_bin_azimuthal_profile,
+                record_compute_execution,
+                resolve_compute_policy,
+            )
 
             policy = resolve_compute_policy()
-            if policy.uses_gpu and img.size >= policy.min_pixels:
+            use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy)
+            if use_gpu:
                 valid_for_gpu = usable if usable is not None else inclusion
                 binned = gpu_bin_azimuthal_profile(
                     img,
@@ -456,6 +462,14 @@ def _bin_azimuthal_from_2d(
                     quadrant_means,
                     q_bounds,
                 )
+            record_compute_execution(
+                "bin_azimuthal_profile",
+                actual_backend="cpu",
+                requested_backend=policy.requested_backend,
+                device_name=None,
+                fallback_reason=dispatch_reason,
+                n_pixels=int(img.size),
+            )
         if q_mag is None:
             # Fast bounding-box pre-filter skips hypot & arctan2 on ~99% of detector pixels
             in_box = (np.abs(qx) <= q_max) & (np.abs(qy) <= q_max)

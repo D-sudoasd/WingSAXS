@@ -27,9 +27,11 @@ from butterfly_saxs.campaign import (
 from butterfly_saxs.cli import build_parser, main as cli_main
 from butterfly_saxs.compute import (
     ComputeCapabilities,
+    ComputeExecutionTracker,
     GPUDeviceInfo,
     classify_gpu_device,
     detect_compute_capabilities,
+    detect_cpu_topology,
     gpu_azimuthal_harmonics,
     gpu_bin_azimuthal_profile,
     gpu_bin_multi_sector_profiles,
@@ -42,6 +44,7 @@ from butterfly_saxs.compute import (
     resolve_pyfai_method,
     resolve_workers,
     select_gpu_device,
+    track_compute_execution,
     use_compute_policy,
 )
 from butterfly_saxs.physics.harmonics import compute_azimuthal_harmonics_and_order
@@ -698,3 +701,435 @@ def test_doctor_compute_checks_and_benchmark_json_contract(capsys: pytest.Captur
     text_out = capsys.readouterr().out
     assert "Live 2D SAXS Benchmark" in text_out
     assert "CPU Cores" in text_out
+
+
+# ---------------------------------------------------------------------------
+# 5. Honest Actual-Execution GPU Telemetry & Hardening Regressions
+# ---------------------------------------------------------------------------
+
+def test_small_image_below_min_pixels_honestly_reports_cpu_telemetry(tmp_path: Path) -> None:
+    """Small images (< min_pixels) MUST report actual_backend='cpu', gpu_device=None,
+    gpu_ops_executed=0, and fallback_reason='below_pixel_threshold' (never claiming GPU)."""
+
+    from butterfly_saxs import pipeline
+
+    image, qx, qy, valid = _make_synthetic_2d_frame((64, 64), seed=41)
+    assert image.size < compute.DEFAULT_GPU_MIN_PIXELS
+
+    # Use a synthetic OpenCL-capable capability snapshot so this test validates the
+    # threshold invariant deterministically on both GPU and CPU-only hosts.
+    fake_gpu = GPUDeviceInfo(
+        backend="opencl",
+        name="NVIDIA GeForce Test GPU",
+        vendor="NVIDIA Corporation",
+        platform_name="NVIDIA CUDA",
+        platform_index=0,
+        device_index=0,
+        compute_units=16,
+        memory_mb=8192,
+        fp64=True,
+        is_discrete=True,
+        is_integrated=False,
+        is_nvidia=True,
+    )
+    fake_caps = ComputeCapabilities(
+        physical_cores=8,
+        logical_cores=16,
+        cpu_model="CPU",
+        recommended_workers=8,
+        cupy_available=False,
+        cupy_usable=False,
+        cupy_version=None,
+        cupy_error=None,
+        cupy_devices=(),
+        torch_available=False,
+        torch_cuda_available=False,
+        torch_cuda_usable=False,
+        torch_version=None,
+        torch_cuda_version=None,
+        torch_arch_list=(),
+        torch_error=None,
+        torch_devices=(),
+        pyopencl_available=True,
+        pyopencl_version="2026.1.1",
+        pyopencl_error=None,
+        opencl_devices=(fake_gpu,),
+        selected_opencl_device=fake_gpu,
+        rejected_igpu_devices=(),
+        pyfai_available=True,
+        pyfai_version="2025.12.1",
+        pyfai_opencl_available=True,
+        preferred_backend="opencl",
+        blackwell_sm120_ready=True,
+        blackwell_readiness_notes=(),
+    )
+
+    orig_detect = compute.detect_compute_capabilities
+    compute.detect_compute_capabilities = lambda *, force_refresh=False: fake_caps  # type: ignore[assignment]
+    try:
+        with use_compute_policy(backend="auto"):
+            with track_compute_execution() as tr:
+                sec = gpu_bin_sector_profile(image, qx, qy, q_min=0.1, q_max=0.9, n_q=32, valid_mask=valid)
+                az = gpu_bin_azimuthal_profile(image, qx, qy, q_min=0.2, q_max=0.8, n_bins=72, valid_mask=valid)
+                pol = gpu_polar_bin_2d(
+                    image, np.hypot(qx, qy), np.arctan2(qy, qx), valid, q_min=0.2, q_max=0.8, n_q=8, n_angle=36
+                )
+                harm = gpu_azimuthal_harmonics(image, qx, qy, q_min=0.2, q_max=0.8, valid_mask=valid)
+
+            for out in (sec, az, pol, harm):
+                assert out["backend_used"] == "cpu"
+                assert out["device_name"] is None
+                assert out["fallback_reason"] == "below_pixel_threshold"
+
+            summary = tr.summary()
+            assert summary["actual_backend"] == "cpu"
+            assert summary["gpu_device"] is None
+            assert summary["gpu_ops_executed"] == 0
+            assert summary["cpu_ops_executed"] == 4
+            assert "below_pixel_threshold" in summary["fallback_reasons"]
+
+            # High-level density2d & azimuthal_analysis entrypoints
+            d_prof = density2d.measure_density2d_profile(
+                image, qx=qx, qy=qy, q_window=(0.1, 0.9), n_q=32, valid_mask=valid, q_unit="nm^-1"
+            )
+            assert d_prof.compute_runtime is not None
+            assert d_prof.compute_runtime["actual_backend"] == "cpu"
+            assert d_prof.compute_runtime["gpu_device"] is None
+            assert d_prof.compute_runtime["gpu_ops_executed"] == 0
+            assert d_prof.compute_runtime["cpu_ops_executed"] == 1
+            assert "below_pixel_threshold" in d_prof.compute_runtime["fallback_reasons"]
+
+            az_prof = azimuthal_analysis.measure_azimuthal_profile(
+                image, qx=qx, qy=qy, q_window=(0.2, 0.8), valid_mask=valid, n_bins=72, q_unit="nm^-1"
+            )
+            assert az_prof.compute_runtime is not None
+            assert az_prof.compute_runtime["actual_backend"] == "cpu"
+            assert az_prof.compute_runtime["gpu_device"] is None
+            assert az_prof.compute_runtime["gpu_ops_executed"] == 0
+            assert az_prof.compute_runtime["cpu_ops_executed"] == 1
+            assert "below_pixel_threshold" in az_prof.compute_runtime["fallback_reasons"]
+
+            # Full analyze_frame + run_batch on small synthetic frame
+            arr, qmap = pipeline.synthetic_butterfly((48, 48), return_qmap=True, seed=5)
+            npz_path = tmp_path / "small_00.npz"
+            np.savez(
+                npz_path,
+                data=arr,
+                qx=qmap["qx"],
+                qy=qmap["qy"],
+                q=qmap["q"],
+                q_unit=np.asarray("nm^-1"),
+            )
+            res = pipeline.analyze_frame(npz_path, include_physics=True)
+            assert res.compute_runtime is not None
+            assert res.compute_runtime["actual_backend"] == "cpu"
+            assert res.compute_runtime["gpu_device"] is None
+            assert res.compute_runtime["gpu_ops_executed"] == 0
+            assert res.compute_runtime["cpu_ops_executed"] >= 1
+            assert "below_pixel_threshold" in res.compute_runtime["fallback_reasons"]
+
+            batch_run = pipeline.batch_analyze([npz_path], bounded=True, max_workers=1, include_physics=True)
+            assert batch_run.compute_runtime is not None
+            assert batch_run.compute_runtime["actual_backend"] == "cpu"
+            assert batch_run.compute_runtime["gpu_device"] is None
+            assert batch_run.compute_runtime["gpu_ops_executed"] == 0
+            assert batch_run.compute_runtime["cpu_ops_executed"] >= 1
+            assert "below_pixel_threshold" in batch_run.compute_runtime["fallback_reasons"]
+            assert batch_run.compute_runtime["workers_used"] == 1
+    finally:
+        compute.detect_compute_capabilities = orig_detect  # type: ignore[assignment]
+
+
+def test_simulated_opencl_runtime_error_honestly_reports_cpu_and_fallback_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If OpenCL fails at runtime inside a kernel, execution MUST fall back cleanly to CPU
+    and honestly report actual_backend='cpu', gpu_device=None, and 'opencl_runtime_error'."""
+
+    image, qx, qy, valid = _make_synthetic_2d_frame((96, 96), seed=19)
+    q_arr = np.hypot(qx, qy)
+    ang_arr = np.arctan2(qy, qx)
+
+    fake_gpu = GPUDeviceInfo(
+        backend="opencl",
+        name="NVIDIA GeForce Simulated OpenCL GPU",
+        vendor="NVIDIA Corporation",
+        platform_name="NVIDIA CUDA",
+        platform_index=0,
+        device_index=0,
+        compute_units=16,
+        memory_mb=8192,
+        fp64=True,
+        is_discrete=True,
+        is_integrated=False,
+        is_nvidia=True,
+    )
+    fake_caps = ComputeCapabilities(
+        physical_cores=8,
+        logical_cores=16,
+        cpu_model="CPU",
+        recommended_workers=8,
+        cupy_available=False,
+        cupy_usable=False,
+        cupy_version=None,
+        cupy_error=None,
+        cupy_devices=(),
+        torch_available=False,
+        torch_cuda_available=False,
+        torch_cuda_usable=False,
+        torch_version=None,
+        torch_cuda_version=None,
+        torch_arch_list=(),
+        torch_error=None,
+        torch_devices=(),
+        pyopencl_available=True,
+        pyopencl_version="2026.1.1",
+        pyopencl_error=None,
+        opencl_devices=(fake_gpu,),
+        selected_opencl_device=fake_gpu,
+        rejected_igpu_devices=(),
+        pyfai_available=True,
+        pyfai_version="2025.12.1",
+        pyfai_opencl_available=True,
+        preferred_backend="opencl",
+        blackwell_sm120_ready=True,
+        blackwell_readiness_notes=(),
+    )
+
+    # Compute CPU ground truth first
+    with use_compute_policy(backend="cpu"):
+        ref_sec = gpu_bin_sector_profile(image, qx, qy, q_min=0.1, q_max=0.9, n_q=40, valid_mask=valid)
+        ref_az = gpu_bin_azimuthal_profile(image, qx, qy, q_min=0.2, q_max=0.8, n_bins=72, valid_mask=valid)
+
+    def _boom(_device_info: GPUDeviceInfo) -> Any:
+        raise RuntimeError("simulated CL_OUT_OF_RESOURCES runtime error")
+
+    monkeypatch.setattr(compute, "detect_compute_capabilities", lambda *, force_refresh=False: fake_caps)
+    monkeypatch.setattr(compute, "_get_opencl_runtime", _boom)
+    monkeypatch.setenv(compute.ENV_GPU_MIN_PIXELS, "1")
+
+    with use_compute_policy(backend="opencl"):
+        with track_compute_execution() as tr:
+            sec = gpu_bin_sector_profile(
+                image, qx, qy, q_min=0.1, q_max=0.9, n_q=40, valid_mask=valid, force_gpu=True
+            )
+            az = gpu_bin_azimuthal_profile(
+                image, qx, qy, q_min=0.2, q_max=0.8, n_bins=72, valid_mask=valid, force_gpu=True
+            )
+            pol = gpu_polar_bin_2d(
+                image, q_arr, ang_arr, valid, q_min=0.2, q_max=0.8, n_q=10, n_angle=36, force_gpu=True
+            )
+            in_win = (q_arr >= 0.2) & (q_arr <= 0.8)
+            ms = gpu_bin_multi_sector_profiles(
+                q_arr[in_win],
+                np.mod(np.degrees(ang_arr[in_win]), 360.0),
+                image[in_win],
+                valid[in_win] & np.isfinite(image[in_win]),
+                q_edges=np.linspace(0.2, 0.8, 25),
+                sector_centers_deg=np.arange(0.0, 360.0, 30.0),
+                sector_width_deg=15.0,
+                force_gpu=True,
+            )
+            harm = gpu_azimuthal_harmonics(
+                image, qx, qy, q_min=0.2, q_max=0.8, valid_mask=valid, force_gpu=True
+            )
+
+        for out in (sec, az, pol, ms, harm):
+            assert out["backend_used"] == "cpu"
+            assert out["device_name"] is None
+            assert out["fallback_reason"] == "opencl_runtime_error"
+
+        np.testing.assert_allclose(sec["intensity"], ref_sec["intensity"], rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(az["intensity"], ref_az["intensity"], rtol=1e-12, atol=1e-12, equal_nan=True)
+
+        summary = tr.summary()
+        assert summary["requested_backend"] == "opencl"
+        assert summary["actual_backend"] == "cpu"
+        assert summary["gpu_device"] is None
+        assert summary["gpu_ops_executed"] == 0
+        assert summary["cpu_ops_executed"] == 5
+        assert summary["fallback_reasons"] == ["opencl_runtime_error"]
+
+        # High-level density2d & azimuthal_analysis also report honest CPU fallback
+        d_prof = density2d.measure_density2d_profile(
+            image, qx=qx, qy=qy, q_window=(0.1, 0.9), n_q=40, valid_mask=valid, q_unit="nm^-1"
+        )
+        assert d_prof.compute_runtime is not None
+        assert d_prof.compute_runtime["actual_backend"] == "cpu"
+        assert d_prof.compute_runtime["gpu_device"] is None
+        assert d_prof.compute_runtime["gpu_ops_executed"] == 0
+        assert "opencl_runtime_error" in d_prof.compute_runtime["fallback_reasons"]
+
+        az_prof = azimuthal_analysis.measure_azimuthal_profile(
+            image, qx=qx, qy=qy, q_window=(0.2, 0.8), valid_mask=valid, n_bins=72, q_unit="nm^-1"
+        )
+        assert az_prof.compute_runtime is not None
+        assert az_prof.compute_runtime["actual_backend"] == "cpu"
+        assert az_prof.compute_runtime["gpu_device"] is None
+        assert az_prof.compute_runtime["gpu_ops_executed"] == 0
+        assert "opencl_runtime_error" in az_prof.compute_runtime["fallback_reasons"]
+
+
+@pytest.mark.skipif(not _has_live_discrete_gpu(), reason="No live discrete GPU available")
+def test_live_large_image_gpu_telemetry_end_to_end_pipeline_and_batch(tmp_path: Path) -> None:
+    """Real large-image (>= min_pixels) paths report actual_backend='opencl' + gpu_ops_executed > 0,
+    aggregate telemetry across batch worker processes, and preserve export provenance."""
+
+    from butterfly_saxs import export, pipeline
+
+    # 512x512 = 262,144 pixels >= DEFAULT_GPU_MIN_PIXELS (131,072) without overriding threshold
+    image, qx, qy, valid = _make_synthetic_2d_frame((512, 512), seed=31)
+    assert image.size >= compute.DEFAULT_GPU_MIN_PIXELS
+
+    with use_compute_policy(backend="auto"):
+        d_prof = density2d.measure_density2d_profile(
+            image, qx=qx, qy=qy, q_window=(0.1, 0.9), n_q=80, valid_mask=valid, q_unit="nm^-1"
+        )
+        assert d_prof.compute_runtime is not None
+        assert d_prof.compute_runtime["actual_backend"] in {"opencl", "cupy", "torch_cuda"}
+        assert d_prof.compute_runtime["gpu_ops_executed"] == 1
+        assert d_prof.compute_runtime["cpu_ops_executed"] == 0
+        assert d_prof.compute_runtime["gpu_device"] is not None
+        assert d_prof.compute_runtime["fallback_reasons"] == []
+
+        az_prof = azimuthal_analysis.measure_azimuthal_profile(
+            image, qx=qx, qy=qy, q_window=(0.25, 0.8), valid_mask=valid, n_bins=180, q_unit="nm^-1"
+        )
+        assert az_prof.compute_runtime is not None
+        assert az_prof.compute_runtime["actual_backend"] in {"opencl", "cupy", "torch_cuda"}
+        assert az_prof.compute_runtime["gpu_ops_executed"] == 1
+        assert az_prof.compute_runtime["gpu_device"] is not None
+
+        # Multi-frame parallel batch with real large frames aggregates worker-process GPU ops
+        frame_paths = []
+        for idx in range(2):
+            arr, qmap = pipeline.synthetic_butterfly((400, 400), return_qmap=True, seed=100 + idx)
+            p = tmp_path / f"large_{idx:02d}.npz"
+            np.savez(
+                p,
+                data=arr,
+                qx=qmap["qx"],
+                qy=qmap["qy"],
+                q=qmap["q"],
+                q_unit=np.asarray("nm^-1"),
+            )
+            frame_paths.append(p)
+
+        cfg = {"analysis": {"q_window": [0.15, 0.85], "ridge_method": "azimuthal_peak"}}
+        with track_compute_execution() as outer_tr:
+            batch_run = pipeline.batch_analyze(
+                frame_paths,
+                config=cfg,
+                max_workers="auto",
+                bounded=True,
+                include_physics=True,
+            )
+        assert batch_run.compute_runtime is not None
+        assert batch_run.compute_runtime["actual_backend"] in {"opencl", "cupy", "torch_cuda"}
+        assert batch_run.compute_runtime["gpu_ops_executed"] >= 2
+        assert batch_run.compute_runtime["gpu_device"] is not None
+        assert batch_run.compute_runtime["workers_used"] == (2 if resolve_workers("auto") > 1 else 1)
+        assert outer_tr.summary()["gpu_ops_executed"] == batch_run.compute_runtime["gpu_ops_executed"]
+
+        # Export provenance includes honest compute_runtime without breaking schema
+        exported = export.export_batch(batch_run, tmp_path / "exported")
+        prov = json.loads(exported["provenance"].read_text(encoding="utf-8"))
+        assert prov["compute_runtime"] == batch_run.compute_runtime
+
+    # Same large image under explicit CPU backend reports cpu honestly
+    with use_compute_policy(backend="cpu"):
+        d_cpu = density2d.measure_density2d_profile(
+            image, qx=qx, qy=qy, q_window=(0.1, 0.9), n_q=80, valid_mask=valid, q_unit="nm^-1"
+        )
+        assert d_cpu.compute_runtime is not None
+        assert d_cpu.compute_runtime["actual_backend"] == "cpu"
+        assert d_cpu.compute_runtime["gpu_device"] is None
+        assert d_cpu.compute_runtime["gpu_ops_executed"] == 0
+        assert d_cpu.compute_runtime["cpu_ops_executed"] == 1
+        assert "cpu_requested" in d_cpu.compute_runtime["fallback_reasons"]
+
+
+def test_dynamic_ram_vram_worker_sizing_and_tracker_merge_invariants() -> None:
+    topo = detect_cpu_topology()
+    assert topo["physical_cores"] >= 1
+    assert topo["total_ram_mb"] >= 0
+    assert topo["available_ram_mb"] >= 0
+
+    # Dynamic VRAM-derived worker cap (2048 MB * 0.8 // 512 = 3 workers; never hardcoded SKU)
+    assert resolve_workers("auto", gpu_memory_mb=2048, per_worker_vram_mb=512) <= 3
+    assert resolve_workers("auto", gpu_memory_mb=512, per_worker_vram_mb=512) == 1
+    # Explicit integer or SAXS_WORKERS env override still takes precedence over VRAM heuristic
+    assert resolve_workers(4, gpu_memory_mb=512) == 4
+    assert resolve_workers("auto", env={compute.ENV_WORKERS: "5"}, gpu_memory_mb=512) == 5
+
+    # ComputeExecutionTracker strict invariant: 0 GPU ops -> actual_backend='cpu', gpu_device=None
+    t = ComputeExecutionTracker(requested_backend="auto")
+    t.record("op1", actual_backend="cpu", device_name="SHOULD_BE_IGNORED", fallback_reason="below_pixel_threshold")
+    s = t.summary()
+    assert s["actual_backend"] == "cpu"
+    assert s["gpu_device"] is None
+    assert s["gpu_ops_executed"] == 0
+    assert s["cpu_ops_executed"] == 1
+    assert s["fallback_reasons"] == ["below_pixel_threshold"]
+
+    # Merging a GPU worker summary promotes actual_backend & gpu_device honestly
+    t.merge(
+        {
+            "actual_backend": "opencl",
+            "gpu_device": "Test Discrete GPU",
+            "gpu_ops_executed": 2,
+            "cpu_ops_executed": 0,
+            "fallback_reasons": [],
+        }
+    )
+    s2 = t.summary(workers_used=2)
+    assert s2["actual_backend"] == "opencl"
+    assert s2["gpu_device"] == "Test Discrete GPU"
+    assert s2["gpu_ops_executed"] == 2
+    assert s2["cpu_ops_executed"] == 1
+    assert s2["workers_used"] == 2
+
+
+def test_gui_measurement_entrypoints_flow_through_auto_compute_headless() -> None:
+    """UI measurement worker callables flow naturally through default auto compute without requiring Qt."""
+
+    from butterfly_saxs.ui import azimuthal_page, density2d_page
+
+    image, qx, qy, valid = _make_synthetic_2d_frame((64, 64), seed=77)
+    with use_compute_policy(backend="auto"), track_compute_execution() as tr:
+        d_res = density2d_page._analyze_frame(
+            {
+                "data": image,
+                "qx": qx,
+                "qy": qy,
+                "valid_mask": valid,
+                "q_window": (0.1, 0.9),
+                "azimuth_center_deg": 0.0,
+                "azimuth_half_width_deg": 18.0,
+                "n_q": 32,
+                "q_unit": "nm^-1",
+                "source": "gui-test",
+                "models": ("power_law",),
+            }
+        )
+        az_prof, _az_fit = azimuthal_page._analyze_frame(
+            {
+                "profile": {"q_window": (0.2, 0.8), "n_bins": 72, "statistic": "mean"},
+                "fit": {"model": "gaussian", "max_peaks": 2},
+            },
+            {
+                "data": image,
+                "qx": qx,
+                "qy": qy,
+                "valid_mask": valid,
+                "q_unit": "nm^-1",
+                "source": "gui-test",
+            },
+        )
+
+    assert d_res.profile.compute_runtime is not None
+    assert az_prof.compute_runtime is not None
+    assert tr.summary()["cpu_ops_executed"] == 2
+    assert tr.summary()["actual_backend"] == "cpu"
+    assert tr.summary()["gpu_device"] is None
+    assert "below_pixel_threshold" in tr.summary()["fallback_reasons"]

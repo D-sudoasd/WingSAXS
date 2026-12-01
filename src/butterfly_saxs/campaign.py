@@ -1320,17 +1320,24 @@ def _run_campaign_locked(
 
         if use_processes:
             from .compute import (
-                ENV_COMPUTE_BACKEND,
-                ENV_GPU_DEVICE,
+                detect_compute_capabilities,
+                resolve_compute_policy,
                 worker_process_initializer,
             )
 
+            camp_policy = resolve_compute_policy()
+            camp_caps = (
+                detect_compute_capabilities()
+                if camp_policy.requested_backend != "cpu"
+                else None
+            )
             with ProcessPoolExecutor(
                 max_workers=pool_workers,
                 initializer=worker_process_initializer,
                 initargs=(
-                    os.environ.get(ENV_COMPUTE_BACKEND),
-                    os.environ.get(ENV_GPU_DEVICE),
+                    camp_policy.requested_backend,
+                    camp_policy.device_spec,
+                    camp_caps,
                 ),
             ) as executor:
                 future_map = {

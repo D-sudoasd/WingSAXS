@@ -2521,6 +2521,16 @@ class PipelineResult:
 
         return self.observables.get("lobe_radial_peaks") if isinstance(self.observables, Mapping) else None
 
+    @property
+    def compute_runtime(self) -> dict[str, Any] | None:
+        """Honest actual-execution GPU/CPU telemetry summary for this frame."""
+
+        if isinstance(self.metadata, Mapping):
+            raw = self.metadata.get("compute_runtime")
+            if isinstance(raw, Mapping):
+                return dict(raw)
+        return None
+
     def __getitem__(self, key: str) -> Any:
         return self.to_mapping()[key]
 
@@ -2862,100 +2872,104 @@ def analyze_frame(
     # ellipse fitting enabled here and adapt its result below; calling the
     # standalone ridge/ellipse solver afterwards would fit the same pixels a
     # second time and can make nested/top-level results diverge.
-    observables = measure_observables(
-        image,
-        qmap_obj,
-        config=config,
-        frame=bundle.frame,
-        initial_parameters=initial_parameters,
-        fit_ellipse=True,
-        analysis_domain=domain,
-        cancel_event=cancel_event,
-    )
-    observable_ellipse = observables.get("ellipse") if isinstance(observables, Mapping) else None
-    if isinstance(observable_ellipse, Mapping):
-        # Keep the established verbose names while exposing the compact
-        # longitudinal aliases used by batch/checkpoint consumers.
-        observable_ellipse = dict(observable_ellipse)
-        if "L_N" not in observable_ellipse and "Ln_from_minor_axis_nm" in observable_ellipse:
-            observable_ellipse["L_N"] = observable_ellipse["Ln_from_minor_axis_nm"]
-        if "L_z" not in observable_ellipse and "Lz_from_draw_axis_nm" in observable_ellipse:
-            observable_ellipse["L_z"] = observable_ellipse["Lz_from_draw_axis_nm"]
-        observables["ellipse"] = observable_ellipse
-    ridges = _ridges_from_observable_bundle(observables)
-    if ridges is None:
-        # Compatibility fallback for an injected/legacy observable adapter
-        # that does not expose its measured ridge track.  It does not trigger
-        # an additional ellipse solver; the measured ellipse remains the
-        # authoritative result for this frame.
-        ridges = extract_ridges(
-            image, qmap_obj, config=config, analysis_domain=domain
-        )
-    if isinstance(observables, Mapping) and isinstance(observables.get("ridge"), Mapping):
-        public_ridge = dict(observables["ridge"])
-        public_ridge["points"] = ridges
-        observables = dict(observables)
-        observables["ridge"] = public_ridge
-    ellipse_fit = _public_ellipse_fit(
-        observable_ellipse,
-        n_points=len(ridges),
-        qmap=qmap_obj,
-        config=config,
-    ) if observable_ellipse is not None else {
-        "status": "unavailable",
-        "success": False,
-        "message": "measure_observables did not return an ellipse",
-        "n_points": len(ridges),
-        "ellipses": [],
-        "parameters": {},
-        "flags": ("ellipse_unavailable",),
-    }
-    if options["_ellipse_parameter_settings"] is not None:
-        ellipse_fit["constraint_config"] = _jsonable(
-            options["_ellipse_parameter_settings"], array_summary=False
-        )
-        ellipse_fit["flags"] = tuple(
-            dict.fromkeys(tuple(ellipse_fit.get("flags", ())) + ("ellipse_constraints_active",))
-        )
-    # Make the nested and top-level public views literally share the same
-    # adapter output.  This prevents degree/radian or alias drift at export.
-    observables["ellipse"] = ellipse_fit
-    # ``phi_app_deg`` is measured from the angular lobe profile.  The ellipse
-    # rotation remains ``theta_deg``; no apparent fit angle is relabelled as
-    # alpha or phi.
-    observables.setdefault("phi_app_deg", None)
-    observables.setdefault("alpha_candidate_deg", None)
-    run_full2d = _config_value(config, "full2d", False) if full2d is None else bool(full2d)
-    full2d_result = (
-        fit_full2d(
+    from .compute import track_compute_execution
+
+    with track_compute_execution() as compute_tracker:
+        observables = measure_observables(
             image,
             qmap_obj,
-            ellipse_fit,
             config=config,
             frame=bundle.frame,
             initial_parameters=initial_parameters,
+            fit_ellipse=True,
             analysis_domain=domain,
             cancel_event=cancel_event,
         )
-        if run_full2d
-        else None
-    )
-    if isinstance(full2d_result, Mapping) and full2d_result.get("sampled_indices") is not None:
-        domain = domain.with_sampled_indices(full2d_result["sampled_indices"])
-    saxs_physics_block: dict[str, Any] | None = None
-    if resolved_include_physics:
-        saxs_physics_block = _compute_saxs_physics_block(
-            image,
-            qmap_obj,
-            domain,
+        observable_ellipse = observables.get("ellipse") if isinstance(observables, Mapping) else None
+        if isinstance(observable_ellipse, Mapping):
+            # Keep the established verbose names while exposing the compact
+            # longitudinal aliases used by batch/checkpoint consumers.
+            observable_ellipse = dict(observable_ellipse)
+            if "L_N" not in observable_ellipse and "Ln_from_minor_axis_nm" in observable_ellipse:
+                observable_ellipse["L_N"] = observable_ellipse["Ln_from_minor_axis_nm"]
+            if "L_z" not in observable_ellipse and "Lz_from_draw_axis_nm" in observable_ellipse:
+                observable_ellipse["L_z"] = observable_ellipse["Lz_from_draw_axis_nm"]
+            observables["ellipse"] = observable_ellipse
+        ridges = _ridges_from_observable_bundle(observables)
+        if ridges is None:
+            # Compatibility fallback for an injected/legacy observable adapter
+            # that does not expose its measured ridge track.  It does not trigger
+            # an additional ellipse solver; the measured ellipse remains the
+            # authoritative result for this frame.
+            ridges = extract_ridges(
+                image, qmap_obj, config=config, analysis_domain=domain
+            )
+        if isinstance(observables, Mapping) and isinstance(observables.get("ridge"), Mapping):
+            public_ridge = dict(observables["ridge"])
+            public_ridge["points"] = ridges
+            observables = dict(observables)
+            observables["ridge"] = public_ridge
+        ellipse_fit = _public_ellipse_fit(
+            observable_ellipse,
+            n_points=len(ridges),
+            qmap=qmap_obj,
             config=config,
-            intensity_mode=resolved_intensity_mode,
-            bright_axis_convention=resolved_convention,
-            uncertainty=bundle.uncertainty,
-            uncertainty_source=bundle.uncertainty_source,
-            geometry_cache=geometry_cache,
-            source_metadata=metadata,
+        ) if observable_ellipse is not None else {
+            "status": "unavailable",
+            "success": False,
+            "message": "measure_observables did not return an ellipse",
+            "n_points": len(ridges),
+            "ellipses": [],
+            "parameters": {},
+            "flags": ("ellipse_unavailable",),
+        }
+        if options["_ellipse_parameter_settings"] is not None:
+            ellipse_fit["constraint_config"] = _jsonable(
+                options["_ellipse_parameter_settings"], array_summary=False
+            )
+            ellipse_fit["flags"] = tuple(
+                dict.fromkeys(tuple(ellipse_fit.get("flags", ())) + ("ellipse_constraints_active",))
+            )
+        # Make the nested and top-level public views literally share the same
+        # adapter output.  This prevents degree/radian or alias drift at export.
+        observables["ellipse"] = ellipse_fit
+        # ``phi_app_deg`` is measured from the angular lobe profile.  The ellipse
+        # rotation remains ``theta_deg``; no apparent fit angle is relabelled as
+        # alpha or phi.
+        observables.setdefault("phi_app_deg", None)
+        observables.setdefault("alpha_candidate_deg", None)
+        run_full2d = _config_value(config, "full2d", False) if full2d is None else bool(full2d)
+        full2d_result = (
+            fit_full2d(
+                image,
+                qmap_obj,
+                ellipse_fit,
+                config=config,
+                frame=bundle.frame,
+                initial_parameters=initial_parameters,
+                analysis_domain=domain,
+                cancel_event=cancel_event,
+            )
+            if run_full2d
+            else None
         )
+        if isinstance(full2d_result, Mapping) and full2d_result.get("sampled_indices") is not None:
+            domain = domain.with_sampled_indices(full2d_result["sampled_indices"])
+        saxs_physics_block: dict[str, Any] | None = None
+        if resolved_include_physics:
+            saxs_physics_block = _compute_saxs_physics_block(
+                image,
+                qmap_obj,
+                domain,
+                config=config,
+                intensity_mode=resolved_intensity_mode,
+                bright_axis_convention=resolved_convention,
+                uncertainty=bundle.uncertainty,
+                uncertainty_source=bundle.uncertainty_source,
+                geometry_cache=geometry_cache,
+                source_metadata=metadata,
+            )
+    metadata["compute_runtime"] = compute_tracker.summary(workers_used=1)
     public_analysis = {
         key: value for key, value in options.items()
         if key not in {"butterfly_options", "_ellipse_parameter_settings"}
@@ -3353,10 +3367,18 @@ def batch_analyze(
     for ref in refs:
         stem_counts[ref.path.stem.casefold()] = stem_counts.get(ref.path.stem.casefold(), 0) + 1
 
-    from .compute import resolve_workers
+    from .compute import resolve_compute_policy, resolve_workers
 
     resolved_mode = str(_config_value(config, "batch_mode", "independent"))
-    resolved_workers = resolve_workers(max_workers, n_tasks=len(refs), allow_zero_auto=True)
+    active_policy = resolve_compute_policy()
+    gpu_mem_mb = (
+        active_policy.selected_device.memory_mb
+        if active_policy.uses_gpu and active_policy.selected_device is not None
+        else None
+    )
+    resolved_workers = resolve_workers(
+        max_workers, n_tasks=len(refs), allow_zero_auto=True, gpu_memory_mb=gpu_mem_mb
+    )
     use_picklable_analyzer = resolved_workers > 1 and resolved_mode == "independent" and cancel_event is None
 
     if use_picklable_analyzer:
@@ -3496,13 +3518,20 @@ def _run_project_bounded(
             analysis.get("deduplicate_frames", False),
         )
     )
-    from .compute import resolve_workers
+    from .compute import resolve_compute_policy, resolve_workers
 
     raw_project_workers = analysis.get("max_workers", 1)
+    proj_policy = resolve_compute_policy()
+    proj_gpu_mem = (
+        proj_policy.selected_device.memory_mb
+        if proj_policy.uses_gpu and proj_policy.selected_device is not None
+        else None
+    )
     max_workers = resolve_workers(
         1 if raw_project_workers is None else raw_project_workers,
         n_tasks=len(values),
         allow_zero_auto=True,
+        gpu_memory_mb=proj_gpu_mem,
     )
     series = analysis.get("series")
     start = analysis.get("start")

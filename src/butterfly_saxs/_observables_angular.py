@@ -52,10 +52,27 @@ def measure_angular_spectrum(
     edges = np.linspace(-np.pi, np.pi, n_bins + 1)
     centres = 0.5 * (edges[:-1] + edges[1:])
 
-    from .compute import gpu_polar_bin_2d, resolve_compute_policy
+    from .compute import (
+        _decide_gpu_dispatch,
+        gpu_polar_bin_2d,
+        record_compute_execution,
+        resolve_compute_policy,
+    )
 
     policy = resolve_compute_policy()
-    if policy.uses_gpu and values.size >= policy.min_pixels:
+    use_gpu, dispatch_reason = _decide_gpu_dispatch(values.size, policy)
+    if use_gpu:
+        geom_fp: str | None = None
+        if isinstance(qmap, Mapping):
+            raw_fp = qmap.get("fingerprint")
+            if not raw_fp and isinstance(qmap.get("metadata"), Mapping):
+                raw_fp = qmap["metadata"].get("fingerprint")
+            if isinstance(raw_fp, str) and raw_fp:
+                geom_fp = raw_fp
+        else:
+            raw_fp = getattr(qmap, "fingerprint", None)
+            if isinstance(raw_fp, str) and raw_fp:
+                geom_fp = raw_fp
         # Match measure_angular_spectrum's exact candidate semantics
         # (candidate = finite(values) & finite(q) & q in [q_min, q_max]).
         finite_values_mask = np.isfinite(values)
@@ -69,6 +86,7 @@ def measure_angular_spectrum(
             q_max=q_max,
             n_q=1,
             n_angle=n_bins,
+            geometry_fingerprint=geom_fp if np.all(finite_values_mask) else None,
         )
         candidate_counts = polar["candidate_counts"][0].astype(int)
         counts = polar["counts"][0].astype(int)
@@ -77,6 +95,14 @@ def measure_angular_spectrum(
         else:
             profile = np.asarray(polar["profile"][0], dtype=float)
     else:
+        record_compute_execution(
+            "polar_bin_2d",
+            actual_backend="cpu",
+            requested_backend=policy.requested_backend,
+            device_name=None,
+            fallback_reason=dispatch_reason,
+            n_pixels=int(values.size),
+        )
         candidate = np.isfinite(values) & np.isfinite(q) & (q >= q_min) & (q <= q_max)
         selected = candidate & valid
         idx_all = np.clip(np.digitize(angle[candidate], edges, right=False) - 1, 0, n_bins - 1)
