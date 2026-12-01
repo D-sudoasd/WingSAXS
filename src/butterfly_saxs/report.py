@@ -1065,8 +1065,55 @@ def _build_sample(summary_path: Path, *, force: bool, resume: bool, settings: Ma
                     angular.append(_compact_profile(measurement["angular_rows"], radial=False))
                     np.savez_compressed(frame_folder / "polar_measurements.npz", **measurement["polar"])
                     _write_json(frame_folder / "measurements.json", summary)
-                    frame_report["data"].update({"measurements": (frame_folder / "measurements.json").relative_to(stage).as_posix(),
-                                                  "polar_arrays": (frame_folder / "polar_measurements.npz").relative_to(stage).as_posix()})
+                    from .export import export_radial_1d_csv
+
+                    record_result = record.get("result") if isinstance(record, Mapping) else None
+                    record_meta = (
+                        record_result.get("metadata")
+                        if isinstance(record_result, Mapping)
+                        and isinstance(record_result.get("metadata"), Mapping)
+                        else {}
+                    )
+                    record_phys = (
+                        record_result.get("saxs_physics")
+                        if isinstance(record_result, Mapping)
+                        and isinstance(record_result.get("saxs_physics"), Mapping)
+                        else {}
+                    )
+                    src_i_unit = record_phys.get("source_intensity_unit") or record_meta.get(
+                        "source_intensity_unit"
+                    )
+                    deferred_corr = record_phys.get("deferred_2d_corrections") or record_meta.get(
+                        "deferred_2d_corrections"
+                    )
+                    radial_1d_meta: dict[str, Any] = {"frame_index": position}
+                    if deferred_corr:
+                        radial_1d_meta["deferred_2d_corrections"] = list(deferred_corr)
+                    radial_1d_path = frame_folder / "radial_1d.csv"
+                    export_radial_1d_csv(
+                        radial_1d_path,
+                        [row["q_center"] for row in measurement["radial_rows"]],
+                        [row["mean"] for row in measurement["radial_rows"]],
+                        sigma=[row["sem"] for row in measurement["radial_rows"]],
+                        q_unit=unit,
+                        intensity_mode=intensity_mode,
+                        intensity_unit=str(src_i_unit) if src_i_unit else None,
+                        uncertainty_kind="pixel_sampling_sem",
+                        count=[row["count"] for row in measurement["radial_rows"]],
+                        coverage=[row["coverage"] for row in measurement["radial_rows"]],
+                        frame_id=str(base.get("frame_id", "")) or None,
+                        metadata=radial_1d_meta,
+                        include_diagnostics=True,
+                        drop_empty=True,
+                        force=True,
+                    )
+                    frame_report["data"].update(
+                        {
+                            "measurements": (frame_folder / "measurements.json").relative_to(stage).as_posix(),
+                            "polar_arrays": (frame_folder / "polar_measurements.npz").relative_to(stage).as_posix(),
+                            "radial_1d_csv": radial_1d_path.relative_to(stage).as_posix(),
+                        }
+                    )
                     model = _get_array(archive, keys, "full2d__model_image", "full2d__model")
                     residual = _get_array(archive, keys, "full2d__residual_image", "full2d__residual")
                     frame_render_kwargs: dict[str, Any] = {}

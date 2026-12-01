@@ -152,3 +152,102 @@ def test_khachaturyan_complex_scaling_laws_and_edge_cases() -> None:
     _assert_strict_json(nan_res)
     assert nan_res["success"] is False
     assert nan_res["r1_series_nm"] == [None, None, None]
+
+
+def test_dynamical_scaling_collapse_q1_default_aligns_furukawa_and_reports_ratio() -> None:
+    times = np.array([10.0, 20.0, 40.0, 80.0, 160.0, 320.0])
+    q_grid = np.linspace(0.005, 5.0, 900)
+    q_m = 0.45 * (times / 10.0) ** (-1.0 / 3.0)
+    I_m = 5.0 * (times / 10.0)
+    gamma = 4.0
+
+    I_series = [
+        Im_t * (1.0 + 0.5 * gamma) * ((q_grid / qm_t) ** 2) / (0.5 * gamma + ((q_grid / qm_t) ** (2.0 + gamma)))
+        for qm_t, Im_t in zip(q_m, I_m)
+    ]
+
+    res = compute_dynamical_scaling_collapse(
+        q_grid,
+        I_series,
+        times=times,
+        q_mode="q1",
+        q_window=(0.01, 4.8),
+        furukawa_d=3,
+    )
+    _assert_strict_json(res)
+    assert res["status"] == "estimated"
+    assert res["q1_over_qpeak"] is not None and res["q1_over_qpeak"] > 1.05
+    assert res["furukawa_x_scale"] == pytest.approx(res["q1_over_qpeak"], rel=1e-6)
+    assert res["furukawa_peak_rms"] is not None and res["furukawa_peak_rms"] < 0.02
+    assert res["low_x_slope"] is not None and 1.5 < res["low_x_slope"] < 2.5
+    assert res["high_x_slope"] is not None and -4.5 < res["high_x_slope"] < -2.5
+
+
+def test_dynamical_scaling_collapse_square_list_q_series_and_unsorted_times() -> None:
+    # len(q_list) == n_frames (square shape) previously confused shared-list vs per-frame parsing
+    q_list = list(np.linspace(0.05, 1.5, 8))
+    times_sorted = np.array([10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 640.0, 1280.0])
+    # Early frames have different shape; late 4 frames collapse tightly onto a single curve.
+    curves_sorted = []
+    for i, t in enumerate(times_sorted):
+        qm = 0.45 if i >= 4 else (0.30 + 0.08 * i)
+        x = np.asarray(q_list) / qm
+        width = 0.25 if i >= 4 else (0.15 + 0.1 * i)
+        curves_sorted.append(np.exp(-0.5 * ((x - 1.0) / width) ** 2) + 0.05)
+
+    res_sorted = compute_dynamical_scaling_collapse(
+        q_list, curves_sorted, times=times_sorted, q_mode="q1", late_fraction=0.5
+    )
+    perm = [5, 0, 7, 2, 4, 1, 6, 3]
+    res_shuffled = compute_dynamical_scaling_collapse(
+        q_list,
+        [curves_sorted[i] for i in perm],
+        times=times_sorted[perm],
+        q_mode="q1",
+        late_fraction=0.5,
+    )
+    assert res_sorted["status"] == "estimated"
+    assert res_shuffled["status"] == "estimated"
+    assert res_shuffled["collapse_cv_late"] == pytest.approx(res_sorted["collapse_cv_late"], abs=1e-12)
+
+
+def test_spinodal_validation_conditioning_and_no_overflow_warnings() -> None:
+    import warnings
+
+    q = np.linspace(0.05, 1.0, 20)
+    I_mat = np.vstack([np.exp(-((q - 0.3) ** 2) / 0.02) + 0.1 for _ in range(3)])
+    for bad_late in (0.0, -0.2, 1.5, float("nan")):
+        with pytest.raises(ValueError, match="late_fraction"):
+            compute_dynamical_scaling_collapse(q, I_mat, late_fraction=bad_late)
+
+    for bad_cl in (0.0, 1.0, -0.1, float("nan")):
+        with pytest.raises(ValueError, match="confidence_level"):
+            analyze_joint_spinodal_exponents([1, 2, 3], [0.3, 0.25, 0.2], [1, 2, 3], [1, 1, 1], confidence_level=bad_cl)
+        with pytest.raises(ValueError, match="confidence_level"):
+            analyze_khachaturyan_complex_scaling([10, 12, 15], [20, 30, 45], confidence_level=bad_cl)
+
+    # Small-q CHC conditioning (q ~ 1e-3 => q^2 ~ 1e-6) must stay accurate via centered OLS
+    q_small = np.linspace(8e-4, 7e-3, 40)
+    times_s = np.array([0.0, 100.0, 200.0, 300.0, 400.0])
+    D_eff_true = -2.0e3
+    two_M_kappa_true = 8.0e7  # q_c = sqrt(2e3 / 8e7) = 5e-3
+    R_true = (q_small ** 2) * (-D_eff_true - two_M_kappa_true * (q_small ** 2))
+    I_small = np.vstack([1.2 * np.exp(2.0 * R_true * t) for t in times_s])
+    chc = analyze_cahn_hilliard_cook_early(q_small, I_small, times_s, fit_q_range=(1.0e-3, 5.6e-3))
+    assert chc["success"] is True
+    assert chc["D_eff"] == pytest.approx(D_eff_true, rel=1e-4)
+    assert chc["two_M_kappa"] == pytest.approx(two_M_kappa_true, rel=1e-4)
+    assert chc["q_c"] == pytest.approx(5.0e-3, rel=1e-4)
+
+    # Overflow/inf values on invalid positions must not emit RuntimeWarning
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = analyze_khachaturyan_complex_scaling(
+            [1e300, 10.0, 14.1421356, 20.0, np.inf],
+            [np.nan, 20.0, 40.0, 80.0, -5.0],
+        )
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert not runtime_warnings
+    assert res["success"] is True
+    assert res["r1_median_nm"] == pytest.approx(5.0, rel=1e-5)
+    assert res["r1_series_nm"][0] is None and res["r1_series_nm"][-1] is None

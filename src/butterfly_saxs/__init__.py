@@ -15,6 +15,8 @@ __version__ = "0.7.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_analysis_report": (".report", "build_analysis_report"),
+    "export_radial_1d_csv": (".export", "export_radial_1d_csv"),
+    "export_frame_radial_1d_csv": (".export", "export_frame_radial_1d_csv"),
     "analyze_lamellar_morphology": (".lamellar_analysis", "analyze_lamellar_morphology"),
     "measure_point": (".local_measurement", "measure_point"),
     "extract_line_profile": (".local_measurement", "extract_line_profile"),
@@ -62,6 +64,8 @@ _ALIASES: dict[str, str] = {"ImageFrame": "LoadedImage", "QMap": "GeometryMaps"}
 
 __all__ = [
     "build_analysis_report",
+    "export_radial_1d_csv",
+    "export_frame_radial_1d_csv",
     "analyze_lamellar_morphology",
     "measure_point",
     "extract_line_profile",

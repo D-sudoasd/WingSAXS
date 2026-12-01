@@ -215,21 +215,47 @@ def _extract_flags(record: Any) -> set[str]:
 def _normalise_intensity_unit(record: Any) -> str | None:
     raw = _read_nested(
         record,
-        ("intensity_unit", "calibration_unit", "flux_unit", "units"),
-        ("metadata", "calibration", "provenance"),
+        (
+            "intensity_unit",
+            "source_intensity_unit",
+            "intensity_state",
+            "calibration_unit",
+            "flux_unit",
+            "units",
+        ),
+        ("metadata", "source_provenance", "saxs_physics", "calibration", "provenance"),
     )
     if raw is not None and str(raw).strip():
         text = str(raw).strip()
         low = text.lower().replace(" ", "")
-        if low in {"cm^-1", "cm-1", "1/cm", "cm⁻¹", "abs", "absolute", "calibrated"}:
+        if low in {
+            "cm^-1",
+            "cm-1",
+            "1/cm",
+            "cm⁻¹",
+            "abs",
+            "absolute",
+            "absolute_cm^-1",
+            "absolute_cm-1",
+            "calibrated",
+        }:
             return "cm^-1"
-        if low in {"raw", "counts", "raw_counts", "adu", "uncalibrated", "arb", "a.u."}:
+        if low in {
+            "raw",
+            "counts",
+            "raw_counts",
+            "raw_detector_counts",
+            "adu",
+            "uncalibrated",
+            "arb",
+            "a.u.",
+        }:
             return "raw_counts"
         return text
     cal_flag = _read_nested(
         record,
         ("abs_calibrated", "intensity_calibrated", "calibrated_intensity"),
-        ("metadata", "calibration", "provenance"),
+        ("metadata", "source_provenance", "calibration", "provenance"),
     )
     if isinstance(cal_flag, bool):
         return "cm^-1" if cal_flag else "raw_counts"

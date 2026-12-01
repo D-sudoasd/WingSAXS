@@ -7,6 +7,7 @@ import math
 from typing import Any
 
 import numpy as np
+from scipy.stats import t as student_t
 
 from .._primitives import finite_float as _finite
 from ..settings import canonical_q_unit
@@ -14,6 +15,95 @@ from ..settings import canonical_q_unit
 _FWHM_PER_SIGMA = 2.0 * math.sqrt(2.0 * math.log(2.0))
 _GAS_CONSTANT_KJ_MOL_K = 8.31446261815324e-3  # CODATA 2018 exact R in kJ/(mol*K)
 _KJ_MOL_PER_EV = 96.48533212331002
+
+
+def _ols_line(
+    x: np.ndarray,
+    y: np.ndarray,
+    *,
+    confidence_level: float | None = 0.95,
+) -> dict[str, Any]:
+    """Centered analytical OLS ``y = intercept + slope * x`` with stderr and optional Student-t CI.
+
+    Centering ``x`` avoids squaring the design-matrix condition number in
+    ``X.T @ X`` (critical for small-``q^2`` Cahn-Hilliard-Cook and quadrature
+    streak fits) and yields exact closed-form parameter variances.
+    """
+    if confidence_level is not None:
+        cl = float(confidence_level)
+        if not math.isfinite(cl) or not (0.0 < cl < 1.0):
+            raise ValueError("confidence_level must be finite and strictly in (0, 1)")
+    else:
+        cl = None
+
+    x_arr = np.asarray(x, dtype=float)
+    y_arr = np.asarray(y, dtype=float)
+    n = int(x_arr.size)
+    empty = {
+        "n_points": n,
+        "dof": 0,
+        "slope": None,
+        "intercept": None,
+        "slope_stderr": None,
+        "intercept_stderr": None,
+        "slope_ci": None,
+        "r_squared": None,
+        "rmse": None,
+    }
+    if n < 2 or y_arr.size != n:
+        return empty
+    if not (np.all(np.isfinite(x_arr)) and np.all(np.isfinite(y_arr))):
+        return empty
+
+    x_mean = float(np.mean(x_arr))
+    y_mean = float(np.mean(y_arr))
+    dx = x_arr - x_mean
+    dy = y_arr - y_mean
+    sxx = float(np.dot(dx, dx))
+    x_span = float(np.ptp(x_arr))
+    x_scale = max(float(np.max(np.abs(x_arr))), 1.0e-30)
+    if not math.isfinite(sxx) or sxx <= 0.0 or x_span <= 1.0e-15 * max(x_scale, 1.0e-15):
+        return empty
+
+    slope = float(np.dot(dx, dy) / sxx)
+    intercept = float(y_mean - slope * x_mean)
+    resid = dy - slope * dx
+    sse = float(np.dot(resid, resid))
+    sst = float(np.dot(dy, dy))
+    y_scale2 = max(float(np.max(np.abs(y_arr))) ** 2, 1.0e-30)
+    sst_tol = 1.0e-28 * y_scale2
+    r2 = float(1.0 - sse / sst) if sst > sst_tol else (1.0 if sse <= sst_tol else 0.0)
+    rmse = float(math.sqrt(max(sse, 0.0) / float(n)))
+
+    dof = n - 2
+    slope_se: float | None = None
+    intercept_se: float | None = None
+    slope_ci: list[float | None] | None = None
+    if dof > 0:
+        s2 = max(sse, 0.0) / float(dof)
+        slope_var = s2 / sxx
+        intercept_var = s2 * (1.0 / float(n) + (x_mean * x_mean) / sxx)
+        if math.isfinite(intercept_var) and intercept_var >= 0.0:
+            intercept_se = _finite(math.sqrt(intercept_var))
+        if math.isfinite(slope_var) and slope_var >= 0.0:
+            slope_se = _finite(math.sqrt(slope_var))
+            if cl is not None and slope_se is not None:
+                t_crit = float(student_t.ppf(0.5 * (1.0 + cl), df=dof))
+                slope_ci = [
+                    _finite(slope - t_crit * slope_se),
+                    _finite(slope + t_crit * slope_se),
+                ]
+    return {
+        "n_points": n,
+        "dof": dof,
+        "slope": _finite(slope),
+        "intercept": _finite(intercept),
+        "slope_stderr": slope_se,
+        "intercept_stderr": intercept_se,
+        "slope_ci": slope_ci,
+        "r_squared": _finite(r2),
+        "rmse": _finite(rmse),
+    }
 
 
 def _finite_list(values: np.ndarray) -> list[float | None]:

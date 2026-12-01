@@ -214,6 +214,7 @@ def load_mask(
     records: list[dict[str, Any]],
     external_roots: Sequence[str | os.PathLike[str] | Path] | None = None,
     *,
+    mask_convention: str = "0_valid_1_invalid",
     resolve_path: Callable[..., Path] = _default_resolve_path,
     inline_record: Callable[..., Any] = _default_inline_record,
     read_file_record: Callable[..., Any] = _default_read_file_record,
@@ -248,7 +249,13 @@ def load_mask(
                 raise error_type(
                     "in-memory mask contains multiple frames; select mask_frame explicitly"
                 )
-            if array.ndim != 3 or mask_frame >= array.shape[0]:
+            if (
+                isinstance(mask_frame, bool)
+                or not isinstance(mask_frame, (int, np.integer))
+                or int(mask_frame) < 0
+            ):
+                raise error_type("mask_frame must be a non-negative integer")
+            if array.ndim != 3 or int(mask_frame) >= array.shape[0]:
                 raise error_type(
                     f"mask_frame {mask_frame} is outside in-memory mask with {array.shape[0]} frames"
                 )
@@ -259,6 +266,10 @@ def load_mask(
         )
     if array.dtype.kind == "O":
         raise error_type("mask cannot be object-valued")
+    if array.dtype.kind == "f":
+        if mask_convention == "1_valid_0_invalid":
+            return np.asarray(np.isfinite(array) & (array != 0), dtype=bool), source
+        return np.asarray((~np.isfinite(array)) | (array != 0), dtype=bool), source
     return np.asarray(array != 0, dtype=bool), source
 
 

@@ -439,14 +439,15 @@ def agent_manifest(command: str | None = None) -> dict[str, Any]:
             },
             {
                 "name": "analyze",
-                "purpose": "Single-frame geometry measurement; supports optional --preset {annular,curvature,sector,butterfly_pub}, --beamstop-radius-px, --uncertainty-dataset, --include-physics, and --intensity-mode {calibrated,raw}; --full2d is optional and separate.",
+                "purpose": "Single-frame geometry measurement; supports optional --preset {annular,curvature,sector,butterfly_pub}, --beamstop-radius-px, --uncertainty-dataset, --include-physics, --intensity-mode {calibrated,raw}, and --bright-axis-convention {draw,reference}; --full2d is optional and separate.",
                 "stdout": ANALYSIS_SUMMARY_SCHEMA,
                 "options": {
                     "preset": ["annular", "curvature", "sector", "butterfly_pub"],
                     "beamstop_radius_px": "Optional in-memory beamstop exclusion radius in pixels (non-negative float) or 'auto'; raw mask files stay unchanged.",
-                    "uncertainty_dataset": "Optional HDF5 companion statistical uncertainty dataset path or 'auto' (e.g. /entry/data/uncertainty/statistical).",
+                    "uncertainty_dataset": "Optional HDF5/EDF-companion statistical uncertainty dataset path or 'auto' (e.g. /entry/data/uncertainty/statistical).",
                     "include_physics": "Attach additive 2D SAXS physics summary (azimuthal harmonics/C2-bridge + 4-lobe, radial coarsening, streak width, window-bounded Q_win).",
                     "intensity_mode": ["calibrated", "raw"],
+                    "bright_axis_convention": ["draw", "reference"],
                 },
                 "exit_codes": EXIT_CODES,
             },

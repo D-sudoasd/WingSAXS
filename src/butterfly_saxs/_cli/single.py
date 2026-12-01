@@ -238,6 +238,8 @@ def handle_analyze(args: argparse.Namespace) -> int:
         optional_analyze_kwargs["include_physics"] = True
     if getattr(args, "intensity_mode", None) is not None:
         optional_analyze_kwargs["intensity_mode"] = args.intensity_mode
+    if getattr(args, "bright_axis_convention", None) is not None:
+        optional_analyze_kwargs["bright_axis_convention"] = args.bright_axis_convention
     accepted_opt, unsupported_opt = filter_supported_kwargs(
         analyze_fn, optional_analyze_kwargs
     )

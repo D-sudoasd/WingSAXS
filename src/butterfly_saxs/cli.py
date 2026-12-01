@@ -195,6 +195,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="强度标定模式（calibrated 或 raw；raw 模式下不报告无物理尺度的 Q_win）",
     )
+    analyze_parser.add_argument(
+        "--bright-axis-convention",
+        choices=_BRIGHT_AXIS_CONVENTIONS,
+        default=None,
+        help="亮翼轴约定：draw（默认，亮翼围绕拉伸轴分布，适用于剪切/拉伸片晶与纺锤蝶形）或 reference（亮翼沿参考轴方向分布，适用于金属赤道桥蝶形）",
+    )
     analyze_parser.add_argument("-o", "--output", help="JSON/NPZ 文件或输出目录")
     analyze_parser.add_argument(
         "--full2d", action="store_true", help="调用可选的 full2d 精修模块"

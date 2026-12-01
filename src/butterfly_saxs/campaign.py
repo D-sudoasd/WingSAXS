@@ -259,28 +259,14 @@ def _file_sha256(path: Path, cache: dict[Path, str]) -> str:
     return digest
 
 
-def _import_h5py() -> Any:
-    """Import ``h5py`` after registering ``hdf5plugin`` compression filters when available."""
-
-    try:
-        import hdf5plugin  # noqa: F401
-    except ImportError:
-        pass
-    import h5py
-
-    return h5py
-
-
-def _is_supported_h5_dataset_shape(shape: tuple[int, ...]) -> bool:
-    """Return True for 2D, 3D stack, or singleton-channel 4D ``(N, 1, H, W)`` datasets."""
-
-    if len(shape) in {2, 3}:
-        return True
-    return len(shape) == 4 and shape[1] == 1 and shape[2] >= 4 and shape[3] >= 4
-
-
 def _inspect_h5_dataset(path: Path, dataset: str | None) -> tuple[str, tuple[int, ...]]:
     """Inspect an HDF5 file read-only to resolve its 2D/3D/singleton-4D frame dataset."""
+
+    from .io import (
+        _import_h5py,
+        _is_supported_h5_dataset_shape,
+        _resolve_nexus_signal_dataset,
+    )
 
     h5py = _import_h5py()
 
@@ -297,6 +283,11 @@ def _inspect_h5_dataset(path: Path, dataset: str | None) -> tuple[str, tuple[int
                     f"HDF5 dataset {dataset!r} in {path} must be 2D, 3D, or singleton-channel 4D (N, 1, H, W), got shape {shape!r}"
                 )
             return dataset.lstrip("/"), shape
+
+        nexus_sig, _ = _resolve_nexus_signal_dataset(handle, h5py)
+        if nexus_sig is not None:
+            obj = handle[nexus_sig]
+            return nexus_sig, tuple(int(dim) for dim in obj.shape)
 
         candidates: list[tuple[str, tuple[int, ...]]] = []
 

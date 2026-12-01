@@ -187,16 +187,17 @@ def canonical_q_unit(value: Any, *, aliases: tuple[str, ...] = ()) -> str:
     """Normalize common q-unit spellings while preserving pixel-q."""
 
     text = str(value or "").strip().lower().replace(" ", "")
-    if text in {"pixel-q", "pixel_q", "pixelq", "pixel", "px"}:
+    if text in {"pixel-q", "pixel_q", "pixelq", "pixel", "px", "q_pixel"}:
         return "pixel-q"
     if text in {
         "1/nm", "nm^-1", "nm^−1", "nm−1", "nm-1", "nm⁻¹",
-        "nm_inv", "nm^-1", "q_nm_inv",
+        "nm_inv", "q_nm_inv", "q_nm^-1",
     }:
         return "nm⁻¹"
     if text in {
-        "1/a", "a^-1", "a−1", "a-1", "angstrom^-1", "å^-1", "å^−1",
+        "1/a", "a^-1", "a^−1", "a−1", "a-1", "angstrom^-1", "å^-1", "å^−1",
         "å−1", "å⁻¹", "1/å", "1/angstrom", "angstrom_inv", "a_inv",
+        "q_a_inv", "q_a^-1",
     }:
         return "Å⁻¹"
     if any(text == str(alias).strip().lower().replace(" ", "") for alias in aliases):

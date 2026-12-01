@@ -58,7 +58,7 @@ src/butterfly_saxs/
 ## 模块边界
 
 - `cli.py` 与 `_cli/` + `cli_contract.py`：面向用户与自动化的严格 JSON CLI 入口（`allow_nan=False`、ASCII 转义）；`cli.py` 仅负责参数解析、错误信封与延迟分发，`import butterfly_saxs.cli`、`--help`、`describe` 及 `doctor` 严格保持零重型科学/UI 库懒加载（不导入 `numpy`/`scipy`/`matplotlib`/`pyFAI`/`PySide6`/`h5py`/`fabio`）。
-- `io.py`：只负责读取原始数组、frame、dataset 和元数据，不做归一化或物理解释；`valid_mask=True` 为有效像素，外部 `mask=True` 为无效像素。显式 HDF5 `dataset` 直接访问数据集（避免全树扫描），并支持可选 `uncertainty_dataset`（含 `"auto"` 探测 `/entry/data/uncertainty/statistical` 等伴随统计不确定度）。
+- `io.py`：只负责读取原始数组、frame、dataset 和元数据，不做归一化或物理解释；`valid_mask=True` 为有效像素，外部 `mask=True` 为无效像素。显式 HDF5 `dataset` 直接访问数据集（避免全树扫描）；省略 `dataset` 时按 NeXus `NXdata/@signal`（及 `@default` 链）自动唯一解析信号数据集并在多路歧义时严格失败；支持 `uncertainty_dataset`（含 `"auto"` 探测 `/entry/data/uncertainty/statistical` 及 EDF 头部声明的 `UncertaintyHDF5` 伴随文件）并提取强度单位与未烧录 2D 校正 provenance。
 - `validation.py`：定义严格结果 schema 和统一 `analysis-domain`；测量、ridge、ellipse、`full2d` 与导出共享同一最终像素集合。
 - `service.py`/`pipeline.py`：把 CLI、Qt 与批处理统一到同一 `analysis` 合同（`service.py` 严格保持无 Qt）；`flat_ellipse` 的 ratio/a/b/angle/center 约束传入观测 ridge 椭圆拟合，`geometry-only` 操作不会隐式启动 `full2d`。支持内存叠加 `beamstop_radius_px`（数值或 `"auto"`，不修改原始 mask 文件）、可选 `uncertainty_dataset`、`include_physics` 与 `intensity_mode`（`calibrated`/`raw`）。
 - `preflight/`（及顶层 `preflight_*.py` 兼容重导出垫片）：在拟合前只读核验 package、manifest、PONI、mask、单位、校正/不确定度状态和读写前后 SHA-256，按统一规则递归计算核心计算源码树摘要（`source_tree_sha256`），生成 green/yellow/red 证据。
