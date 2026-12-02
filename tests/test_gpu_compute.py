@@ -1133,3 +1133,115 @@ def test_gui_measurement_entrypoints_flow_through_auto_compute_headless() -> Non
     assert tr.summary()["actual_backend"] == "cpu"
     assert tr.summary()["gpu_device"] is None
     assert "below_pixel_threshold" in tr.summary()["fallback_reasons"]
+
+
+def test_pci_vendor_id_unified_memory_and_vram_batch_sizing() -> None:
+    is_disc_nv, is_igpu_nv, is_nv = compute.classify_gpu_device(
+        "Device 120",
+        vendor="PCI",
+        platform_name="OpenCL",
+        compute_units=36,
+        vendor_id=0x10DE,
+        host_unified_memory=False,
+    )
+    assert (is_disc_nv, is_igpu_nv, is_nv) == (True, False, True)
+
+    is_disc_apu, is_igpu_apu, is_nv_apu = compute.classify_gpu_device(
+        "Unknown APU",
+        vendor="AMD",
+        platform_name="OpenCL",
+        compute_units=12,
+        vendor_id=0x1002,
+        host_unified_memory=True,
+    )
+    assert (is_disc_apu, is_igpu_apu, is_nv_apu) == (False, True, False)
+
+    bsz = compute.compute_vram_batch_size(512 * 512, bytes_per_element=32)
+    assert bsz >= 1
+
+
+@pytest.mark.skipif(not _has_live_discrete_gpu(), reason="No live discrete GPU available")
+def test_live_gpu_ridge_smooth_ellipse_profile_batch_pyfai_and_doctor(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from butterfly_saxs.butterfly_ridge import trace_butterfly_ridges
+    from pyFAI.integrator.azimuthal import AzimuthalIntegrator
+
+    image, qx, qy, valid = _make_synthetic_2d_frame((384, 384), seed=55)
+    q_arr = np.hypot(qx, qy)
+
+    # 1. Masked Gaussian smooth parity (CuPy / OpenCL vs SciPy CPU)
+    gs_cpu = compute.gpu_masked_gaussian_smooth_2d(image, valid, sigma=2.2, backend="cpu")
+    gs_gpu = compute.gpu_masked_gaussian_smooth_2d(
+        image, valid, sigma=2.2, backend="gpu", force_gpu=True
+    )
+    assert gs_gpu["backend_used"] in {"cupy", "opencl"}
+    assert "NVIDIA" in str(gs_gpu["device_name"])
+    np.testing.assert_allclose(gs_gpu["support"], gs_cpu["support"], rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(gs_gpu["numerator"], gs_cpu["numerator"], rtol=1e-11, atol=1e-11)
+
+    gs_ocl = compute.gpu_masked_gaussian_smooth_2d(
+        image, valid, sigma=2.2, backend="opencl", force_gpu=True
+    )
+    assert gs_ocl["backend_used"] == "opencl"
+    np.testing.assert_allclose(gs_ocl["numerator"], gs_cpu["numerator"], rtol=1e-11, atol=1e-11)
+
+    # 2. Butterfly curvature ridge tracing default GPU vs CPU parity
+    qmap = {"qx": qx, "qy": qy, "q": q_arr, "q_unit": "nm^-1"}
+    with use_compute_policy(backend="cpu"):
+        ridges_cpu = trace_butterfly_ridges(image, qmap, (0.2, 0.85), mask=~valid)
+    old_min = os.environ.get(compute.ENV_GPU_MIN_PIXELS)
+    try:
+        os.environ[compute.ENV_GPU_MIN_PIXELS] = "1"
+        with use_compute_policy(backend="auto"), track_compute_execution() as r_tr:
+            ridges_gpu = trace_butterfly_ridges(image, qmap, (0.2, 0.85), mask=~valid)
+    finally:
+        if old_min is None:
+            os.environ.pop(compute.ENV_GPU_MIN_PIXELS, None)
+        else:
+            os.environ[compute.ENV_GPU_MIN_PIXELS] = old_min
+    assert r_tr.summary()["gpu_ops_executed"] >= 1
+    assert len(ridges_gpu["points"]) == len(ridges_cpu["points"])
+    for pg, pc in zip(ridges_gpu["points"], ridges_cpu["points"]):
+        assert pg["qx"] == pytest.approx(pc["qx"], rel=1e-6, abs=1e-6)
+        assert pg["qy"] == pytest.approx(pc["qy"], rel=1e-6, abs=1e-6)
+
+    # 3. Ring / tilted ellipse azimuthal profile parity
+    el_cpu = compute.gpu_sample_ellipse_azimuthal_profile(
+        image, qx, qy, a_semi=0.55, b_semi=0.42, theta_rad=0.4, half_band_q=0.05,
+        n_bins=120, valid_mask=valid, backend="cpu",
+    )
+    el_gpu = compute.gpu_sample_ellipse_azimuthal_profile(
+        image, qx, qy, a_semi=0.55, b_semi=0.42, theta_rad=0.4, half_band_q=0.05,
+        n_bins=120, valid_mask=valid, backend="gpu", force_gpu=True,
+    )
+    el_ocl = compute.gpu_sample_ellipse_azimuthal_profile(
+        image, qx, qy, a_semi=0.55, b_semi=0.42, theta_rad=0.4, half_band_q=0.05,
+        n_bins=120, valid_mask=valid, backend="opencl", force_gpu=True,
+    )
+    assert el_gpu["backend_used"] in {"cupy", "opencl"}
+    assert el_ocl["backend_used"] == "opencl"
+    np.testing.assert_array_equal(el_gpu["counts"], el_cpu["counts"])
+    np.testing.assert_array_equal(el_ocl["counts"], el_cpu["counts"])
+    np.testing.assert_allclose(el_gpu["intensity"], el_cpu["intensity"], rtol=1e-11, atol=1e-11, equal_nan=True)
+    np.testing.assert_allclose(el_ocl["intensity"], el_cpu["intensity"], rtol=1e-11, atol=1e-11, equal_nan=True)
+
+    # 4. Batched pyFAI 2D OpenCL polar integration
+    ai = AzimuthalIntegrator(
+        dist=1.0, poni1=192 * 172e-6, poni2=192 * 172e-6,
+        pixel1=172e-6, pixel2=172e-6, wavelength=1.0e-10,
+    )
+    frames_f32 = [image.astype(np.float32), (image * 1.1).astype(np.float32)]
+    b_cpu = compute.pyfai_integrate2d_batch(ai, frames_f32, 128, 72, backend="cpu")
+    b_gpu = compute.pyfai_integrate2d_batch(ai, frames_f32, 128, 72, backend="auto")
+    assert len(b_gpu) == 2
+    for rg, rc in zip(b_gpu, b_cpu):
+        np.testing.assert_allclose(rg.intensity, rc.intensity, rtol=1e-4, atol=1e-4)
+
+    # 5. bsaxs doctor --json discrete GPU default status
+    assert doctor.main(["--json"]) == 0
+    doc_payload = json.loads(capsys.readouterr().out)
+    json.dumps(doc_payload, allow_nan=False)
+    assert doc_payload["compute"]["gpu_default_enabled"] is True
+    assert "NVIDIA" in str(doc_payload["compute"]["active_gpu_device"])
+    assert doc_payload["compute"]["active_gpu_vram_mb"] > 0

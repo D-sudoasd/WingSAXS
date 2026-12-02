@@ -378,7 +378,20 @@ def _collect_compute_checks(
                 f"{caps.physical_cores} physical / {caps.logical_cores} logical cores"
                 f"{ram_note} (auto workers={policy.workers}, model={caps.cpu_model})"
             ),
-        )
+        ),
+        DiagnosticCheck(
+            name="Default Compute Acceleration",
+            category="compute",
+            required=False,
+            ok=True,
+            detail=(
+                f"GPU default enabled ({policy.effective_backend} on "
+                f"{policy.selected_device.name}, {policy.selected_device.memory_mb} MB VRAM, "
+                f"discrete={policy.selected_device.is_discrete})"
+                if policy.uses_gpu and policy.selected_device is not None
+                else f"CPU mode active ({policy.fallback_reason or 'cpu requested'})"
+            ),
+        ),
     ]
 
     sel_ocl = caps.selected_opencl_device
@@ -486,6 +499,12 @@ def _collect_compute_checks(
     )
 
     return checks, {
+        "gpu_default_enabled": bool(policy.uses_gpu),
+        "effective_backend": policy.effective_backend,
+        "active_gpu_device": policy.selected_device.name if policy.selected_device is not None else None,
+        "active_gpu_vram_mb": (
+            int(policy.selected_device.memory_mb) if policy.selected_device is not None else 0
+        ),
         "capabilities": caps.to_dict(),
         "policy": policy.to_dict(),
     }
