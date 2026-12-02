@@ -618,7 +618,7 @@ def render_lamellar_3d(
     else:
         _draw_3d_blank(ax, scene, language, limits)
     labels = ("x", "y", "z")
-    for index, label in enumerate(labels):
+    for _index, label in enumerate(labels):
         suffix = _unit_label(scene)
         getattr(ax, f"set_{label}label")(f"{label} ({suffix})", color=_MUTED, fontproperties=font)
     ax.set_xlim(float(limits[0, 0]), float(limits[1, 0]))

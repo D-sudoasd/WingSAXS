@@ -972,7 +972,7 @@ def test_io_npz_bytes_q_unit_png_frame0_nan_mask_and_tiff_single_frame(tmp_path:
     loaded_png = load_image(png_path, frame=0)
     assert loaded_png.data.shape == (8, 8)
     assert loaded_png.frame == 0
-    with pytest.raises(Exception):
+    with pytest.raises((ValueError, IndexError)):
         load_image(png_path, frame=1)
 
     # 3. Float NaN in valid_mask -> False (invalid); in external_mask -> True (masked out)

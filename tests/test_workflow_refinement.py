@@ -1136,7 +1136,7 @@ def test_legacy_batch_analyze_delegates_common_runner_and_preserves_quality_resu
     monkeypatch.setattr(pipeline, "analyze_frame", fake_analyze)
     results = batch_analyze(paths)
     assert len(results) == 2
-    with pytest.raises(Exception):
+    with pytest.raises((OSError, RuntimeError)):
         monkeypatch.setattr(
             pipeline,
             "analyze_frame",

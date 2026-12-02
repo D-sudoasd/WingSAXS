@@ -381,7 +381,7 @@ def test_summary_long_observables_keep_full_bbox_at_980_and_1600(qtbot, tmp_path
     qtbot.waitExposed(window)
     for width, name in ((980, "980"), (1600, "1600")):
         window.resize(width, 680 if width == 980 else 1050)
-        qtbot.waitUntil(lambda: window.width() == width, timeout=1_000)
+        qtbot.waitUntil(lambda w=width: window.width() == w, timeout=1_000)
         assert page.quality_summary.width() <= width
         for label in (
             page.quality_summary.status_label,

@@ -117,7 +117,7 @@ if QT_AVAILABLE:
             self.margin.setValue(0.1)
             self.margin.setSuffix(" × span")
             self.margin.setAccessibleName(_t("margin", self._language))
-            for label, widget, key in (
+            for _label, widget, key in (
                 ("rowsLabel", self.rows, "rows"),
                 ("columnsLabel", self.columns, "columns"),
                 ("marginLabel", self.margin, "margin"),

@@ -463,7 +463,7 @@ def test_live_gpu_vs_cpu_parity_density2d_azimuthal_polar_multisector_harmonics(
         else:
             os.environ[compute.ENV_GPU_MIN_PIXELS] = old_min
     assert len(tr_gpu["points"]) == len(tr_cpu["points"])
-    for p_g, p_c in zip(tr_gpu["points"], tr_cpu["points"]):
+    for p_g, p_c in zip(tr_gpu["points"], tr_cpu["points"], strict=True):
         assert p_g["qx"] == pytest.approx(p_c["qx"], rel=1e-10, abs=1e-10)
         assert p_g["qy"] == pytest.approx(p_c["qy"], rel=1e-10, abs=1e-10)
 
@@ -505,7 +505,7 @@ def test_live_gpu_vs_cpu_parity_density2d_azimuthal_polar_multisector_harmonics(
         else:
             os.environ[compute.ENV_GPU_MIN_PIXELS] = old_min
     assert len(sp_gpu["sectors"]) == len(sp_cpu["sectors"])
-    for s_g, s_c in zip(sp_gpu["sectors"], sp_cpu["sectors"]):
+    for s_g, s_c in zip(sp_gpu["sectors"], sp_cpu["sectors"], strict=True):
         np.testing.assert_allclose(s_g["raw_mean"], s_c["raw_mean"], rtol=1e-10, atol=1e-10, equal_nan=True)
 
     # 5. Direct 2D azimuthal harmonics GPU vs CPU parity
@@ -1202,7 +1202,7 @@ def test_live_gpu_ridge_smooth_ellipse_profile_batch_pyfai_and_doctor(
             os.environ[compute.ENV_GPU_MIN_PIXELS] = old_min
     assert r_tr.summary()["gpu_ops_executed"] >= 1
     assert len(ridges_gpu["points"]) == len(ridges_cpu["points"])
-    for pg, pc in zip(ridges_gpu["points"], ridges_cpu["points"]):
+    for pg, pc in zip(ridges_gpu["points"], ridges_cpu["points"], strict=True):
         assert pg["qx"] == pytest.approx(pc["qx"], rel=1e-6, abs=1e-6)
         assert pg["qy"] == pytest.approx(pc["qy"], rel=1e-6, abs=1e-6)
 
@@ -1235,7 +1235,7 @@ def test_live_gpu_ridge_smooth_ellipse_profile_batch_pyfai_and_doctor(
     b_cpu = compute.pyfai_integrate2d_batch(ai, frames_f32, 128, 72, backend="cpu")
     b_gpu = compute.pyfai_integrate2d_batch(ai, frames_f32, 128, 72, backend="auto")
     assert len(b_gpu) == 2
-    for rg, rc in zip(b_gpu, b_cpu):
+    for rg, rc in zip(b_gpu, b_cpu, strict=True):
         np.testing.assert_allclose(rg.intensity, rc.intensity, rtol=1e-4, atol=1e-4)
 
     # 5. bsaxs doctor --json discrete GPU default status
@@ -1245,3 +1245,238 @@ def test_live_gpu_ridge_smooth_ellipse_profile_batch_pyfai_and_doctor(
     assert doc_payload["compute"]["gpu_default_enabled"] is True
     assert "NVIDIA" in str(doc_payload["compute"]["active_gpu_device"])
     assert doc_payload["compute"]["active_gpu_vram_mb"] > 0
+
+
+def test_gpu_adversarial_edge_cases_and_value_error_preservation() -> None:
+    """Empty, 1x1, all-masked, all-NaN, non-contiguous/read-only/int frames and ValueError preservation."""
+
+    img_empty = np.empty((0, 0), dtype=np.float64)
+    mask_empty = np.empty((0, 0), dtype=bool)
+    img_1x1 = np.array([[42.0]], dtype=np.float64)
+    qx_1x1 = np.array([[0.4]], dtype=np.float64)
+    qy_1x1 = np.array([[0.3]], dtype=np.float64)
+    q_1x1 = np.hypot(qx_1x1, qy_1x1)
+    ang_1x1 = np.arctan2(qy_1x1, qx_1x1)
+    mask_1x1 = np.array([[True]], dtype=bool)
+
+    # 1. Empty frames never crash OpenCL/CuPy even with force_gpu=True
+    for bk in ("cpu", "gpu", "opencl"):
+        sec_e = gpu_bin_sector_profile(
+            img_empty, img_empty, img_empty, q_min=0.1, q_max=1.0, n_q=8,
+            valid_mask=mask_empty, backend=bk, force_gpu=(bk != "cpu"),
+        )
+        assert sec_e["counts"].shape == (8,) and int(sec_e["counts"].sum()) == 0
+        az_e = gpu_bin_azimuthal_profile(
+            img_empty, img_empty, img_empty, q_min=0.1, q_max=1.0, n_bins=8,
+            valid_mask=mask_empty, backend=bk, force_gpu=(bk != "cpu"),
+        )
+        assert az_e["counts"].shape == (8,) and int(az_e["counts"].sum()) == 0
+        pol_e = gpu_polar_bin_2d(
+            img_empty, img_empty, img_empty, mask_empty,
+            q_min=0.1, q_max=1.0, n_q=4, n_angle=8, backend=bk, force_gpu=(bk != "cpu"),
+        )
+        assert pol_e["counts"].shape == (4, 8) and int(pol_e["counts"].sum()) == 0
+        harm_e = gpu_azimuthal_harmonics(
+            img_empty, img_empty, img_empty, q_min=0.1, q_max=1.0,
+            valid_mask=mask_empty, backend=bk, force_gpu=(bk != "cpu"),
+        )
+        assert harm_e["n_pixels"] == 0 and harm_e["a0"] is None
+        json.dumps(harm_e, allow_nan=False)
+        gs_e = compute.gpu_masked_gaussian_smooth_2d(
+            img_empty, mask_empty, sigma=1.5, backend=bk, force_gpu=(bk != "cpu"),
+        )
+        assert gs_e["support"].shape == (0, 0) and gs_e["numerator"].shape == (0, 0)
+        el_e = compute.gpu_sample_ellipse_azimuthal_profile(
+            img_empty, img_empty, img_empty, a_semi=0.5, half_band_q=0.1,
+            n_bins=8, valid_mask=mask_empty, backend=bk, force_gpu=(bk != "cpu"),
+        )
+        assert el_e["counts"].shape == (8,) and int(el_e["counts"].sum()) == 0
+
+    # 2. 1x1, all-masked, all-NaN, sigma=0, non-contiguous negative-stride read-only & uint16 frames
+    pol_1_cpu = gpu_polar_bin_2d(img_1x1, q_1x1, ang_1x1, mask_1x1, q_min=0.1, q_max=1.0, n_q=4, n_angle=8, backend="cpu")
+    pol_1_gpu = gpu_polar_bin_2d(img_1x1, q_1x1, ang_1x1, mask_1x1, q_min=0.1, q_max=1.0, n_q=4, n_angle=8, backend="gpu", force_gpu=True)
+    np.testing.assert_array_equal(pol_1_gpu["counts"], pol_1_cpu["counts"])
+    np.testing.assert_allclose(pol_1_gpu["profile"], pol_1_cpu["profile"], rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    gs_1_cpu = compute.gpu_masked_gaussian_smooth_2d(img_1x1, mask_1x1, sigma=1.2, backend="cpu")
+    gs_1_gpu = compute.gpu_masked_gaussian_smooth_2d(img_1x1, mask_1x1, sigma=1.2, backend="gpu", force_gpu=True)
+    np.testing.assert_allclose(gs_1_gpu["support"], gs_1_cpu["support"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(gs_1_gpu["numerator"], gs_1_cpu["numerator"], rtol=1e-12, atol=1e-12)
+
+    gs_zero_sig = compute.gpu_masked_gaussian_smooth_2d(img_1x1, mask_1x1, sigma=0.0, backend="opencl", force_gpu=True)
+    np.testing.assert_allclose(gs_zero_sig["numerator"], img_1x1)
+
+    img_nan = np.full((32, 32), np.nan, dtype=np.float64)
+    qx_s, qy_s = np.meshgrid(np.linspace(-1.0, 1.0, 32), np.linspace(-1.0, 1.0, 32))
+    all_true = np.ones((32, 32), dtype=bool)
+    all_false = np.zeros((32, 32), dtype=bool)
+    gs_nan = compute.gpu_masked_gaussian_smooth_2d(img_nan, all_true, sigma=1.5, backend="gpu", force_gpu=True)
+    assert np.all(gs_nan["support"] == 0.0) and np.all(gs_nan["numerator"] == 0.0)
+    harm_nan = gpu_azimuthal_harmonics(img_nan, qx_s, qy_s, q_min=0.1, q_max=0.9, valid_mask=all_true, backend="gpu", force_gpu=True)
+    assert harm_nan["n_pixels"] == 0
+    json.dumps(harm_nan, allow_nan=False)
+    harm_masked = gpu_azimuthal_harmonics(
+        np.ones((32, 32)), qx_s, qy_s, q_min=0.1, q_max=0.9, valid_mask=all_false, backend="gpu", force_gpu=True
+    )
+    assert harm_masked["n_pixels"] == 0
+    json.dumps(harm_masked, allow_nan=False)
+
+    # Non-contiguous negative-stride read-only uint16 view
+    base_u16 = np.arange(32 * 32, dtype=np.uint16).reshape(32, 32)
+    view_ro = base_u16[::-1, ::-1]
+    view_ro.flags.writeable = False
+    qx_ro = qx_s[::-1, ::-1].copy()
+    qy_ro = qy_s[::-1, ::-1].copy()
+    qx_ro.flags.writeable = False
+    qy_ro.flags.writeable = False
+    for bk in ("gpu", "opencl"):
+        sec_c = gpu_bin_sector_profile(view_ro, qx_ro, qy_ro, q_min=0.1, q_max=0.9, n_q=16, backend="cpu")
+        sec_g = gpu_bin_sector_profile(view_ro, qx_ro, qy_ro, q_min=0.1, q_max=0.9, n_q=16, backend=bk, force_gpu=True)
+        np.testing.assert_array_equal(sec_g["counts"], sec_c["counts"])
+        np.testing.assert_allclose(sec_g["intensity"], sec_c["intensity"], rtol=1e-11, atol=1e-11, equal_nan=True)
+        pol_c = gpu_polar_bin_2d(view_ro, np.hypot(qx_ro, qy_ro), np.arctan2(qy_ro, qx_ro), all_true, q_min=0.1, q_max=0.9, n_q=8, n_angle=16, backend="cpu")
+        pol_g = gpu_polar_bin_2d(view_ro, np.hypot(qx_ro, qy_ro), np.arctan2(qy_ro, qx_ro), all_true, q_min=0.1, q_max=0.9, n_q=8, n_angle=16, backend=bk, force_gpu=True)
+        np.testing.assert_array_equal(pol_g["counts"], pol_c["counts"])
+        np.testing.assert_allclose(pol_g["profile"], pol_c["profile"], rtol=1e-11, atol=1e-11, equal_nan=True)
+
+    # 3. Domain ValueError MUST propagate (never swallowed by GPU fallback)
+    with pytest.raises(ValueError):
+        gpu_bin_sector_profile(img_1x1, qx_1x1, qy_1x1, q_min=float("nan"), q_max=1.0, n_q=8, backend="gpu", force_gpu=True)
+    with pytest.raises(ValueError):
+        gpu_bin_sector_profile(img_1x1, qx_1x1, qy_1x1, q_min=1.0, q_max=0.5, n_q=8, backend="gpu", force_gpu=True)
+    with pytest.raises(ValueError):
+        gpu_bin_sector_profile(img_1x1, qx_1x1, qy_1x1, q_min=0.1, q_max=1.0, n_q=0, backend="gpu", force_gpu=True)
+    with pytest.raises(ValueError):
+        gpu_bin_azimuthal_profile(img_1x1, qx_1x1, qy_1x1, q_min=0.1, q_max=1.0, n_bins=8, angle_range="bad", backend="gpu", force_gpu=True)
+    with pytest.raises(ValueError):
+        gpu_polar_bin_2d(np.ones(4), np.ones(3), np.ones(4), np.ones(4, dtype=bool), q_min=0.1, q_max=1.0, n_q=4, n_angle=4, backend="gpu", force_gpu=True)
+    with pytest.raises(ValueError):
+        gpu_bin_multi_sector_profiles(
+            np.ones(4), np.ones(3), np.ones(4), np.ones(4, dtype=bool),
+            q_edges=np.linspace(0.1, 1.0, 5), sector_centers_deg=np.array([0.0]), sector_width_deg=10.0, backend="gpu", force_gpu=True,
+        )
+    with pytest.raises(ValueError):
+        gpu_azimuthal_harmonics(img_1x1, qx_1x1, qy_1x1, q_min=float("nan"), q_max=1.0, backend="gpu", force_gpu=True)
+    with pytest.raises(ValueError):
+        compute.gpu_masked_gaussian_smooth_2d(np.ones(4), np.ones(4, dtype=bool), sigma=1.0, backend="gpu", force_gpu=True)
+    with pytest.raises(ValueError):
+        compute.gpu_masked_gaussian_smooth_2d(img_1x1, mask_1x1, sigma=-0.5, backend="gpu", force_gpu=True)
+    with pytest.raises(ValueError):
+        compute.gpu_masked_gaussian_smooth_2d(img_1x1, mask_1x1, sigma=float("nan"), backend="gpu", force_gpu=True)
+    with pytest.raises(ValueError):
+        compute.gpu_sample_ellipse_azimuthal_profile(
+            img_1x1, qx_1x1, qy_1x1, a_semi=float("nan"), half_band_q=0.1, n_bins=8, backend="gpu", force_gpu=True
+        )
+    with pytest.raises(ValueError):
+        compute.gpu_sample_ellipse_azimuthal_profile(
+            img_1x1, qx_1x1, qy_1x1, a_semi=0.5, theta_rad=float("nan"), half_band_q=0.1, n_bins=8, backend="gpu", force_gpu=True
+        )
+
+    # 4. pyFAI validation & MemoryError non-duplication / non-infinite-loop check
+    class _FakeAI:
+        def __init__(self, fail_cpu_oom: bool = False) -> None:
+            self.fail_cpu_oom = fail_cpu_oom
+            self.calls = 0
+
+        def integrate1d(self, data: Any, npt: int, **kwargs: Any) -> Any:
+            return (data.shape, npt)
+
+        def integrate2d(self, data: Any, npt_rad: int, npt_azim: int, **kwargs: Any) -> Any:
+            self.calls += 1
+            method = kwargs.get("method")
+            if self.fail_cpu_oom:
+                raise MemoryError("simulated host OOM")
+            if isinstance(method, tuple) and len(method) >= 3 and method[2] == "opencl":
+                raise MemoryError("simulated gpu OOM")
+            return {"sum": float(np.sum(data)), "npt": (npt_rad, npt_azim)}
+
+    fake_ai = _FakeAI()
+    with pytest.raises(ValueError):
+        compute.pyfai_integrate1d(fake_ai, img_empty, 16, backend="cpu")
+    with pytest.raises(ValueError):
+        compute.pyfai_integrate1d(fake_ai, img_1x1, 0, backend="cpu")
+    with pytest.raises(ValueError):
+        compute.pyfai_integrate2d(fake_ai, img_empty, 16, 16, backend="cpu")
+    with pytest.raises(ValueError):
+        compute.pyfai_integrate2d(fake_ai, img_1x1, 0, 16, backend="cpu")
+
+    batch_out = compute.pyfai_integrate2d_batch(
+        fake_ai, [np.ones((4, 4)), np.full((4, 4), 2.0)], 8, 8, backend="auto"
+    )
+    assert [item["sum"] for item in batch_out] == [16.0, 32.0]
+
+    oom_ai = _FakeAI(fail_cpu_oom=True)
+    with pytest.raises(MemoryError):
+        compute.pyfai_integrate2d_batch(oom_ai, [np.ones((4, 4))], 8, 8, backend="cpu")
+
+
+@pytest.mark.skipif(not _has_live_discrete_gpu(), reason="No live discrete GPU available")
+def test_multithreaded_opencl_cupy_and_pyfai_concurrency() -> None:
+    """Concurrent ThreadPoolExecutor stress test across OpenCL, CuPy, and shared pyFAI integrators."""
+
+    from concurrent.futures import ThreadPoolExecutor
+    from pyFAI.integrator.azimuthal import AzimuthalIntegrator
+
+    image, qx, qy, valid = _make_synthetic_2d_frame((192, 192), seed=88)
+    q_arr = np.hypot(qx, qy)
+    ang_arr = np.arctan2(qy, qx)
+    in_win = (q_arr >= 0.15) & (q_arr <= 0.85)
+    qv = q_arr[in_win]
+    av_deg = np.mod(np.degrees(ang_arr[in_win]), 360.0)
+    iv = image[in_win]
+    fv = valid[in_win]
+    q_edges = np.linspace(0.15, 0.85, 33, dtype=np.float64)
+    centres = np.arange(0.0, 360.0, 30.0, dtype=np.float64)
+
+    ref_sec = gpu_bin_sector_profile(image, qx, qy, q_min=0.15, q_max=0.85, n_q=32, valid_mask=valid, backend="cpu")
+    ref_az = gpu_bin_azimuthal_profile(image, qx, qy, q_min=0.15, q_max=0.85, n_bins=36, valid_mask=valid, backend="cpu")
+    ref_pol = gpu_polar_bin_2d(image, q_arr, ang_arr, valid, q_min=0.15, q_max=0.85, n_q=16, n_angle=36, backend="cpu")
+    ref_ms = gpu_bin_multi_sector_profiles(qv, av_deg, iv, fv, q_edges=q_edges, sector_centers_deg=centres, sector_width_deg=15.0, backend="cpu")
+    ref_h = gpu_azimuthal_harmonics(image, qx, qy, q_min=0.2, q_max=0.8, valid_mask=valid, backend="cpu")
+    ref_gs = compute.gpu_masked_gaussian_smooth_2d(image, valid, sigma=1.8, backend="cpu")
+    ref_el = compute.gpu_sample_ellipse_azimuthal_profile(
+        image, qx, qy, a_semi=0.5, b_semi=0.4, theta_rad=0.3, half_band_q=0.05, n_bins=36, valid_mask=valid, backend="cpu"
+    )
+
+    ai = AzimuthalIntegrator(
+        dist=1.0, poni1=96 * 172e-6, poni2=96 * 172e-6,
+        pixel1=172e-6, pixel2=172e-6, wavelength=1.0e-10,
+    )
+    img_f32 = image.astype(np.float32)
+    ref_p1 = compute.pyfai_integrate1d(ai, img_f32, 64, backend="cpu")
+    ref_p2 = compute.pyfai_integrate2d(ai, img_f32, 64, 36, backend="cpu")
+
+    def _worker(tid: int) -> None:
+        bk = "opencl" if tid % 2 == 0 else "gpu"
+        sec = gpu_bin_sector_profile(image, qx, qy, q_min=0.15, q_max=0.85, n_q=32, valid_mask=valid, backend=bk, force_gpu=True)
+        np.testing.assert_allclose(sec["intensity"], ref_sec["intensity"], rtol=1e-11, atol=1e-11, equal_nan=True)
+
+        az = gpu_bin_azimuthal_profile(image, qx, qy, q_min=0.15, q_max=0.85, n_bins=36, valid_mask=valid, backend=bk, force_gpu=True)
+        np.testing.assert_allclose(az["intensity"], ref_az["intensity"], rtol=1e-11, atol=1e-11, equal_nan=True)
+
+        pol = gpu_polar_bin_2d(image, q_arr, ang_arr, valid, q_min=0.15, q_max=0.85, n_q=16, n_angle=36, backend=bk, force_gpu=True)
+        np.testing.assert_allclose(pol["profile"], ref_pol["profile"], rtol=1e-11, atol=1e-11, equal_nan=True)
+
+        ms = gpu_bin_multi_sector_profiles(qv, av_deg, iv, fv, q_edges=q_edges, sector_centers_deg=centres, sector_width_deg=15.0, backend=bk, force_gpu=True)
+        np.testing.assert_array_equal(ms["raw_counts"], ref_ms["raw_counts"])
+        np.testing.assert_allclose(ms["raw_sums"], ref_ms["raw_sums"], rtol=1e-10, atol=1e-10)
+
+        h = gpu_azimuthal_harmonics(image, qx, qy, q_min=0.2, q_max=0.8, valid_mask=valid, backend=bk, force_gpu=True)
+        assert h["n_pixels"] == ref_h["n_pixels"]
+        assert h["a0"] == pytest.approx(ref_h["a0"], rel=1e-11, abs=1e-11)
+
+        gs = compute.gpu_masked_gaussian_smooth_2d(image, valid, sigma=1.8, backend=bk, force_gpu=True)
+        np.testing.assert_allclose(gs["numerator"], ref_gs["numerator"], rtol=1e-11, atol=1e-11)
+
+        el = compute.gpu_sample_ellipse_azimuthal_profile(
+            image, qx, qy, a_semi=0.5, b_semi=0.4, theta_rad=0.3, half_band_q=0.05, n_bins=36, valid_mask=valid, backend=bk, force_gpu=True
+        )
+        np.testing.assert_allclose(el["intensity"], ref_el["intensity"], rtol=1e-11, atol=1e-11, equal_nan=True)
+
+        p1 = compute.pyfai_integrate1d(ai, img_f32, 64, backend="auto")
+        np.testing.assert_allclose(p1.intensity, ref_p1.intensity, rtol=1e-4, atol=1e-4)
+        p2 = compute.pyfai_integrate2d(ai, img_f32, 64, 36, backend="auto")
+        np.testing.assert_allclose(p2.intensity, ref_p2.intensity, rtol=1e-4, atol=1e-4)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_worker, range(12)))

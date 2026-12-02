@@ -189,7 +189,7 @@ def test_dynamical_scaling_collapse_square_list_q_series_and_unsorted_times() ->
     times_sorted = np.array([10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 640.0, 1280.0])
     # Early frames have different shape; late 4 frames collapse tightly onto a single curve.
     curves_sorted = []
-    for i, t in enumerate(times_sorted):
+    for i, _t in enumerate(times_sorted):
         qm = 0.45 if i >= 4 else (0.30 + 0.08 * i)
         x = np.asarray(q_list) / qm
         width = 0.25 if i >= 4 else (0.15 + 0.1 * i)

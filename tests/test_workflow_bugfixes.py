@@ -401,7 +401,7 @@ def test_service_set_poni_none_resets_qmap_and_failed_poni_keeps_cache(tmp_path)
     assert svc._qmap is not None and service._read(svc._qmap, ("q_unit",), "nm^-1") != "pixel-q"
     svc._geometry_cache[((48, 48), "sentinel")] = object()
 
-    with pytest.raises(Exception):
+    with pytest.raises((FileNotFoundError, ValueError, OSError)):
         svc.set_poni(tmp_path / "missing.poni")
     assert ((48, 48), "sentinel") in svc._geometry_cache
 

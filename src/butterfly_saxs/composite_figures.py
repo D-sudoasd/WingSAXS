@@ -638,7 +638,7 @@ def plot_saxs_2d_panel(
 
         # Concentric q-reference circles (e.g., beamstop cutoff, q* ring).
         if q_circles:
-            for idx, item in enumerate(q_circles):
+            for _idx, item in enumerate(q_circles):
                 if isinstance(item, Mapping):
                     radius = float(item["q"])
                     c_label = item.get("label")
@@ -2203,7 +2203,7 @@ def _row_num(row: Mapping[str, Any], *keys: str) -> float | None:
 def _row_time_axis(rows: Sequence[Mapping[str, Any]]) -> tuple[np.ndarray, str, bool]:
     times: list[float | None] = []
     units: set[str] = set()
-    for idx, row in enumerate(rows):
+    for _idx, row in enumerate(rows):
         t_h = _row_num(row, "elapsed_h", "time_h")
         if t_h is not None:
             times.append(t_h)

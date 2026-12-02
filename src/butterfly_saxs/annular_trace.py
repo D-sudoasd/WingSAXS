@@ -165,7 +165,7 @@ def _select_and_connect(points, *, angle_step_deg, min_track_points=3):
             point.update(accepted=False, valid=False, reason="reference_axis_or_streak_region")
             point["trajectory_selection_reason"] = "reference_axis_or_streak_region"
 
-    for (ring, quadrant), indices in choices.items():
+    for (_ring, _quadrant), indices in choices.items():
         ordered = sorted(indices, key=lambda item: (-prominence(item), item))
         for rank, index in enumerate(ordered, start=1):
             points[index]["candidate_rank_in_quadrant"] = rank
