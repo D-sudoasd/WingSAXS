@@ -913,7 +913,7 @@ def _build_sample(summary_path: Path, *, force: bool, resume: bool, settings: Ma
             zip_obj = getattr(archive, "zip", None)
             groups = _array_groups(archive.files)
             unit_records = _detail_records(folder, prefix)
-            for position, source in enumerate(frames):
+            for position, _source in enumerate(frames):
                 record = next(unit_records, {})
                 unit = _q_unit(record)
                 keys = groups.get(position, {})

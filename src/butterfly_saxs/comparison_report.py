@@ -368,17 +368,21 @@ def _load_sample_data(entry: Mapping[str, Any], index: int) -> dict[str, Any]:
             param_names: Sequence[str],
             *,
             convert_q_to_L_nm: bool = False,
+            _pdict: Mapping[str, Any] = pdict,
+            _frow: Mapping[str, Any] = frow,
+            _frame_q_unit: str = frame_q_unit,
+            _frame_status: str = frame_status,
         ) -> tuple[float | None, float | None, str]:
             # Priority 1: explicit parameter_long row with value / candidate_value / status.
             for pname in param_names:
-                prow = pdict.get(pname)
+                prow = _pdict.get(pname)
                 if prow is None:
                     continue
                 v = _num(prow.get("value"))
                 cv = _num(prow.get("candidate_value"))
-                st = prow.get("publication_status") or prow.get("evidence_status") or prow.get("status") or frame_status
+                st = prow.get("publication_status") or prow.get("evidence_status") or prow.get("status") or _frame_status
                 if convert_q_to_L_nm:
-                    p_unit = prow.get("unit") or frame_q_unit
+                    p_unit = prow.get("unit") or _frame_q_unit
                     v = q_to_period_nm(v, p_unit) if v is not None else None
                     cv = q_to_period_nm(cv, p_unit) if cv is not None else None
                 val, ev = _classify_evidence(v, cv, st)
@@ -388,12 +392,12 @@ def _load_sample_data(entry: Mapping[str, Any], index: int) -> dict[str, Any]:
                     return None, None, "failed"
 
             # Priority 2: measurement / frame summary scalar.
-            v_frame = _extract_nested_scalar(frow, *frame_keys)
-            c_frame = _extract_nested_scalar(frow, *(f"{k}_candidate" for k in frame_keys))
+            v_frame = _extract_nested_scalar(_frow, *frame_keys)
+            c_frame = _extract_nested_scalar(_frow, *(f"{k}_candidate" for k in frame_keys))
             if convert_q_to_L_nm:
-                v_frame = q_to_period_nm(v_frame, frame_q_unit) if v_frame is not None else None
-                c_frame = q_to_period_nm(c_frame, frame_q_unit) if c_frame is not None else None
-            st = frow.get("evidence_status") or frow.get("publication_status") or frame_status
+                v_frame = q_to_period_nm(v_frame, _frame_q_unit) if v_frame is not None else None
+                c_frame = q_to_period_nm(c_frame, _frame_q_unit) if c_frame is not None else None
+            st = _frow.get("evidence_status") or _frow.get("publication_status") or _frame_status
             val, ev = _classify_evidence(v_frame, c_frame, st)
             return (val if ev == "estimate" else None), (val if ev == "candidate" else c_frame), ev
 
@@ -2166,7 +2170,7 @@ def build_comparison_report(
 
     def _rel_figure_files(manifest: Mapping[str, Any]) -> list[str]:
         rels: list[str] = []
-        for fmt, abs_path in manifest["figure_paths"].items():
+        for _fmt, abs_path in manifest["figure_paths"].items():
             rels.append(Path(abs_path).relative_to(out_root).as_posix())
         rels.append(Path(manifest["manifest_path"]).relative_to(out_root).as_posix())
         return rels

@@ -175,7 +175,7 @@ def coerce_parameter_rows(parameters: Any = None) -> list[ParameterRow]:
             pass
     elif hasattr(parameters, "specs"):
         try:
-            parameters = dict(getattr(parameters, "specs"))
+            parameters = dict(parameters.specs)
         except (TypeError, ValueError):
             pass
     if isinstance(parameters, Mapping):

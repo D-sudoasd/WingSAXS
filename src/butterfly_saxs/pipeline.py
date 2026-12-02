@@ -532,9 +532,9 @@ def _coerce_qmap(value: Any, shape: tuple[int, int]) -> Any:
             attrs["q_unit"] = metadata["q_unit"]
         elif "unit" in metadata:
             attrs["q_unit"] = metadata["unit"]
-    if hasattr(value, "beam_center_xy") and getattr(value, "beam_center_xy") is not None:
+    if hasattr(value, "beam_center_xy") and value.beam_center_xy is not None:
         attrs.setdefault("metadata", {})
-        attrs["metadata"]["beam_center_xy"] = list(getattr(value, "beam_center_xy"))
+        attrs["metadata"]["beam_center_xy"] = list(value.beam_center_xy)
     if "q_unit" not in attrs:
         for obj_candidate in (value, inspect_source):
             for name in ("q_unit", "unit"):
@@ -815,7 +815,7 @@ def _read_frame_bundle(
     if isinstance(source, np.ndarray) or (
         hasattr(source, "data") and not isinstance(source, (str, os.PathLike))
     ):
-        data = source if isinstance(source, np.ndarray) else getattr(source, "data")
+        data = source if isinstance(source, np.ndarray) else source.data
         image = _coerce_array(data)
         metadata = dict(getattr(source, "metadata", {}) or {})
         source_path = getattr(source, "path", None) or getattr(source, "source", None)

@@ -46,6 +46,7 @@ import threading
 import time
 from typing import Any
 import warnings
+import weakref
 
 
 ENV_COMPUTE_BACKEND = "SAXS_COMPUTE_BACKEND"
@@ -295,8 +296,119 @@ _CACHED_CAPABILITIES: ComputeCapabilities | None = None
 _THREAD_POLICY = threading.local()
 _THREAD_TRACKERS = threading.local()
 _GPU_BACKENDS = frozenset({"opencl", "cupy", "torch_cuda"})
+_NON_FALLBACK_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
 _DEFAULT_RAM_MB_PER_WORKER = 512
 _DEFAULT_VRAM_MB_PER_WORKER = 512
+_PYFAI_AI_LOCKS_GUARD = threading.RLock()
+_PYFAI_AI_LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = weakref.WeakKeyDictionary()
+_PYFAI_AI_FALLBACK_LOCK = threading.RLock()
+_CUPY_KERNEL_LOCK = threading.RLock()
+_CUPY_SEGMENTED_SUM_KERNEL: Any = None
+
+
+def _get_cupy_segmented_sum_kernel(cp: Any) -> Any:
+    """Return a cached deterministic per-segment FP64 reduction CUDA kernel.
+
+    Avoids both atomic non-determinism and CUB ``cumsum`` decoupled-lookback
+    non-determinism / catastrophic prefix-sum cancellation.
+    """
+    global _CUPY_SEGMENTED_SUM_KERNEL
+    with _CUPY_KERNEL_LOCK:
+        if _CUPY_SEGMENTED_SUM_KERNEL is None:
+            _CUPY_SEGMENTED_SUM_KERNEL = cp.RawKernel(
+                r"""
+                extern "C" __global__ void segmented_sum_f64(
+                    const double* __restrict__ sorted_vals,
+                    const long long* __restrict__ start_idx,
+                    const long long* __restrict__ end_idx,
+                    double* __restrict__ out_sums,
+                    long long n_segs
+                ) {
+                    long long tid = (long long)blockDim.x * (long long)blockIdx.x
+                                    + (long long)threadIdx.x;
+                    if (tid >= n_segs) return;
+                    long long s = start_idx[tid];
+                    long long e = end_idx[tid];
+                    double acc = 0.0;
+                    for (long long i = s; i <= e; ++i) {
+                        acc += sorted_vals[i];
+                    }
+                    out_sums[tid] = acc;
+                }
+                """,
+                "segmented_sum_f64",
+            )
+        return _CUPY_SEGMENTED_SUM_KERNEL
+
+
+def _get_pyfai_integrator_lock(ai: Any) -> threading.RLock:
+    """Return a per-integrator re-entrant lock serializing pyFAI OpenCL/CSR state."""
+    with _PYFAI_AI_LOCKS_GUARD:
+        try:
+            lock = _PYFAI_AI_LOCKS.get(ai)
+            if lock is None:
+                lock = threading.RLock()
+                _PYFAI_AI_LOCKS[ai] = lock
+            return lock
+        except TypeError:
+            return _PYFAI_AI_FALLBACK_LOCK
+
+
+def _is_bool_scalar(value: Any) -> bool:
+    return isinstance(value, bool) or type(value).__name__ == "bool_"
+
+
+def _validate_finite_float(
+    name: str,
+    value: Any,
+    *,
+    min_value: float | None = None,
+    strict_min: bool = False,
+) -> float:
+    if _is_bool_scalar(value):
+        raise ValueError(f"{name} must be a finite number, not bool")
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number; got {value!r}") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite; got {value!r}")
+    if min_value is not None:
+        if (strict_min and out <= min_value) or (not strict_min and out < min_value):
+            op = ">" if strict_min else ">="
+            raise ValueError(f"{name} must be {op} {min_value:g}; got {value!r}")
+    return out
+
+
+def _validate_positive_int(name: str, value: Any, *, min_value: int = 1) -> int:
+    if _is_bool_scalar(value):
+        raise ValueError(f"{name} must be an integer >= {min_value}, not bool")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{name} must be an integer >= {min_value}; got {value!r}")
+        out = int(value)
+    else:
+        try:
+            out = int(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{name} must be an integer >= {min_value}; got {value!r}") from exc
+    if out < min_value:
+        raise ValueError(f"{name} must be >= {min_value}; got {value!r}")
+    return out
+
+
+def _validate_q_bounds(
+    q_min: Any,
+    q_max: Any,
+    *,
+    allow_equal: bool = True,
+) -> tuple[float, float]:
+    lo = _validate_finite_float("q_min", q_min)
+    hi = _validate_finite_float("q_max", q_max)
+    if (allow_equal and lo > hi) or (not allow_equal and lo >= hi):
+        cmp_text = "<=" if allow_equal else "<"
+        raise ValueError(f"q_min ({lo:g}) must be {cmp_text} q_max ({hi:g})")
+    return lo, hi
 
 
 def _current_requested_backend(
@@ -1407,13 +1519,18 @@ def detect_compute_capabilities(*, force_refresh: bool = False) -> ComputeCapabi
 
 
 def reset_compute_cache() -> None:
-    """Clear cached capability probe and OpenCL runtime handles (useful in tests)."""
+    """Clear cached capability probe, OpenCL runtime handles, and pyFAI lock registry."""
 
     global _CACHED_CAPABILITIES
     with _CAPABILITY_LOCK:
         _CACHED_CAPABILITIES = None
     with _OCL_RUNTIME_LOCK:
         _OCL_RUNTIMES.clear()
+    with _PYFAI_AI_LOCKS_GUARD:
+        _PYFAI_AI_LOCKS.clear()
+    global _CUPY_SEGMENTED_SUM_KERNEL
+    with _CUPY_KERNEL_LOCK:
+        _CUPY_SEGMENTED_SUM_KERNEL = None
 
 
 @contextmanager
@@ -1954,7 +2071,7 @@ __kernel void bin_polar_2d_f64(
         if (ai < 0) ai = 0;
         if (ai >= n_angle) ai = n_angle - 1;
 
-        int flat = qi * n_angle + ai;
+        const long flat = (long)qi * (long)n_angle + (long)ai;
         atom_inc(&cand_counts[flat]);
 
         uchar v = valid_arr[i];
@@ -2046,7 +2163,7 @@ __kernel void multi_sector_reduce_f64(
     ulong rc = 0UL;
     double rs = 0.0;
     for (int c = 0; c < n_chunks; c++) {
-        ulong off = ((ulong)(s * n_chunks + c)) * (ulong)n_q + (ulong)b;
+        ulong off = ((ulong)s * (ulong)n_chunks + (ulong)c) * (ulong)n_q + (ulong)b;
         gc += part_gc[off];
         rc += part_rc[off];
         rs += part_rs[off];
@@ -2269,7 +2386,7 @@ class _OpenCLRuntime:
         self.ctx = cl.Context([dev])
         self.queue = cl.CommandQueue(self.ctx)
         self.local_mem_bytes = int(getattr(dev, "local_mem_size", 32768) or 32768)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self._geom_cache: OrderedDict[tuple[Any, ...], tuple[Any, int, Any]] = OrderedDict()
         self._geom_cache_bytes = 0
         # Derive device buffer cache budget dynamically from queried VRAM (5%, 64-1024 MiB)
@@ -2341,16 +2458,21 @@ class _OpenCLRuntime:
 
 
 _OCL_RUNTIME_LOCK = threading.RLock()
-_OCL_RUNTIMES: dict[tuple[int, int], _OpenCLRuntime] = {}
+_OCL_RUNTIMES: OrderedDict[tuple[int, int], _OpenCLRuntime] = OrderedDict()
+_MAX_OCL_RUNTIMES = 16
 
 
 def _get_opencl_runtime(device_info: GPUDeviceInfo) -> _OpenCLRuntime:
     key = (int(device_info.platform_index), int(device_info.device_index))
     with _OCL_RUNTIME_LOCK:
         rt = _OCL_RUNTIMES.get(key)
-        if rt is None:
-            rt = _OpenCLRuntime(device_info)
-            _OCL_RUNTIMES[key] = rt
+        if rt is not None:
+            _OCL_RUNTIMES.move_to_end(key)
+            return rt
+        rt = _OpenCLRuntime(device_info)
+        _OCL_RUNTIMES[key] = rt
+        while len(_OCL_RUNTIMES) > _MAX_OCL_RUNTIMES:
+            _OCL_RUNTIMES.popitem(last=False)
         return rt
 
 
@@ -2501,6 +2623,13 @@ def gpu_bin_sector_profile(
 
     import numpy as np
 
+    q_lo, q_hi = _validate_q_bounds(q_min, q_max, allow_equal=False)
+    az_center = _validate_finite_float("azimuth_center_deg", azimuth_center_deg)
+    az_half_w = _validate_finite_float(
+        "azimuth_half_width_deg", azimuth_half_width_deg, min_value=0.0
+    )
+    n_q_int = _validate_positive_int("n_q", n_q, min_value=1)
+
     img = np.ascontiguousarray(image, dtype=np.float64)
     qx_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qx, dtype=np.float64), img.shape))
     qy_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qy, dtype=np.float64), img.shape))
@@ -2508,25 +2637,30 @@ def gpu_bin_sector_profile(
         usable = np.ones(img.shape, dtype=bool)
     else:
         usable = np.ascontiguousarray(np.broadcast_to(np.asarray(valid_mask, dtype=bool), img.shape))
-    n_q_int = int(n_q)
-    edges = (
-        np.linspace(float(q_min), float(q_max), n_q_int + 1, dtype=np.float64)
-        if q_edges is None
-        else np.ascontiguousarray(q_edges, dtype=np.float64)
-    )
+    if q_edges is None:
+        edges = np.linspace(q_lo, q_hi, n_q_int + 1, dtype=np.float64)
+    else:
+        edges = np.ascontiguousarray(q_edges, dtype=np.float64)
+        if edges.ndim != 1 or edges.size != n_q_int + 1 or not np.all(np.isfinite(edges)):
+            raise ValueError(f"q_edges must be a 1D finite array of length n_q + 1 ({n_q_int + 1})")
+        if np.any(np.diff(edges) <= 0.0):
+            raise ValueError("q_edges must be strictly increasing")
     q_centers = 0.5 * (edges[:-1] + edges[1:])
 
     policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
+    if img.size == 0:
+        use_gpu, dispatch_reason = False, "empty_input"
+    else:
+        use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
     if not use_gpu:
         out = _cpu_bin_sector_profile(
             img,
             qx_arr,
             qy_arr,
-            q_min=float(q_min),
-            q_max=float(q_max),
-            azimuth_center_deg=float(azimuth_center_deg),
-            azimuth_half_width_deg=float(azimuth_half_width_deg),
+            q_min=q_lo,
+            q_max=q_hi,
+            azimuth_center_deg=az_center,
+            azimuth_half_width_deg=az_half_w,
             n_q=n_q_int,
             usable=usable,
             edges=edges,
@@ -2543,8 +2677,10 @@ def gpu_bin_sector_profile(
         )
         return out
 
-    center = float(azimuth_center_deg) % 360.0
-    half_w = float(azimuth_half_width_deg)
+    center = az_center % 360.0
+    half_w = az_half_w
+    q_min = q_lo
+    q_max = q_hi
     runtime_fallback: str | None = None
 
     if policy.effective_backend == "cupy" and policy.selected_device is not None:
@@ -2628,6 +2764,8 @@ def gpu_bin_sector_profile(
                     "device_name": policy.selected_device.name,
                     "fallback_reason": None,
                 }
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             runtime_fallback = "cupy_runtime_error"
 
@@ -2713,6 +2851,8 @@ def gpu_bin_sector_profile(
                 "device_name": policy.selected_device.name,
                 "fallback_reason": None,
             }
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             runtime_fallback = "torch_cuda_runtime_error"
 
@@ -2828,6 +2968,8 @@ def gpu_bin_sector_profile(
                 "device_name": policy.selected_device.name,
                 "fallback_reason": None,
             }
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             runtime_fallback = "opencl_runtime_error"
 
@@ -2963,6 +3105,13 @@ def gpu_bin_azimuthal_profile(
 
     import numpy as np
 
+    q_lo, q_hi = _validate_q_bounds(q_min, q_max, allow_equal=True)
+    n_b = _validate_positive_int("n_bins", n_bins, min_value=1)
+    if angle_range not in {"minus_pi_pi", "zero_360"}:
+        raise ValueError(f"angle_range must be 'minus_pi_pi' or 'zero_360'; got {angle_range!r}")
+    if statistic not in {"mean", "sum"}:
+        raise ValueError(f"statistic must be 'mean' or 'sum'; got {statistic!r}")
+
     img = np.ascontiguousarray(image, dtype=np.float64)
     qx_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qx, dtype=np.float64), img.shape))
     qy_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qy, dtype=np.float64), img.shape))
@@ -2971,9 +3120,13 @@ def gpu_bin_azimuthal_profile(
         if valid_mask is None
         else np.ascontiguousarray(np.broadcast_to(np.asarray(valid_mask, dtype=bool), img.shape))
     )
-    n_b = int(n_bins)
+    q_min = q_lo
+    q_max = q_hi
     policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
+    if img.size == 0:
+        use_gpu, dispatch_reason = False, "empty_input"
+    else:
+        use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
     if not use_gpu:
         out = _cpu_bin_azimuthal_profile(
             img,
@@ -3107,6 +3260,8 @@ def gpu_bin_azimuthal_profile(
                     "fallback_reason": None,
                 }
             runtime_fallback = "opencl_local_mem_exceeded"
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             runtime_fallback = "opencl_runtime_error"
 
@@ -3224,6 +3379,8 @@ def gpu_bin_azimuthal_profile(
                 "device_name": policy.selected_device.name,
                 "fallback_reason": None,
             }
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             runtime_fallback = f"{policy.effective_backend}_runtime_error"
 
@@ -3340,16 +3497,28 @@ def gpu_polar_bin_2d(
 
     import numpy as np
 
+    q_lo, q_hi = _validate_q_bounds(q_min, q_max, allow_equal=True)
+    nq = _validate_positive_int("n_q", n_q, min_value=1)
+    na = _validate_positive_int("n_angle", n_angle, min_value=1)
+
     val_arr = np.ascontiguousarray(values, dtype=np.float64).ravel()
     q_arr = np.ascontiguousarray(q, dtype=np.float64).ravel()
     ang_arr = np.ascontiguousarray(angle, dtype=np.float64).ravel()
     valid_arr = np.ascontiguousarray(valid, dtype=bool).ravel()
-    nq = int(n_q)
-    na = int(n_angle)
+    if not (val_arr.size == q_arr.size == ang_arr.size == valid_arr.size):
+        raise ValueError(
+            "values, q, angle, and valid must have identical element counts; "
+            f"got {(val_arr.size, q_arr.size, ang_arr.size, valid_arr.size)}"
+        )
+    q_min = q_lo
+    q_max = q_hi
     total = nq * na
 
     policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    use_gpu, dispatch_reason = _decide_gpu_dispatch(val_arr.size, policy, force_gpu=force_gpu)
+    if val_arr.size == 0:
+        use_gpu, dispatch_reason = False, "empty_input"
+    else:
+        use_gpu, dispatch_reason = _decide_gpu_dispatch(val_arr.size, policy, force_gpu=force_gpu)
     if not use_gpu:
         out = _cpu_polar_bin_2d(
             val_arr, q_arr, ang_arr, valid_arr, q_min=float(q_min), q_max=float(q_max), n_q=nq, n_angle=na
@@ -3405,6 +3574,8 @@ def gpu_polar_bin_2d(
                 "device_name": policy.selected_device.name,
                 "fallback_reason": None,
             }
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             runtime_fallback = "cupy_runtime_error"
 
@@ -3446,6 +3617,8 @@ def gpu_polar_bin_2d(
                 "device_name": policy.selected_device.name,
                 "fallback_reason": None,
             }
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             runtime_fallback = "torch_cuda_runtime_error"
 
@@ -3515,6 +3688,8 @@ def gpu_polar_bin_2d(
                 "device_name": policy.selected_device.name,
                 "fallback_reason": None,
             }
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             runtime_fallback = "opencl_runtime_error"
 
@@ -3592,15 +3767,27 @@ def gpu_bin_multi_sector_profiles(
 
     import numpy as np
 
+    sec_width = _validate_finite_float("sector_width_deg", sector_width_deg, min_value=0.0)
     qv = np.ascontiguousarray(q_values, dtype=np.float64).ravel()
     av = np.ascontiguousarray(angle_deg_values, dtype=np.float64).ravel()
     iv = np.ascontiguousarray(image_values, dtype=np.float64).ravel()
     fv = np.ascontiguousarray(finite_intensity, dtype=bool).ravel()
+    if not (qv.size == av.size == iv.size == fv.size):
+        raise ValueError(
+            "q_values, angle_deg_values, image_values, and finite_intensity must have identical "
+            f"lengths; got {(qv.size, av.size, iv.size, fv.size)}"
+        )
     edges = np.ascontiguousarray(q_edges, dtype=np.float64).ravel()
     centres = np.ascontiguousarray(sector_centers_deg, dtype=np.float64).ravel()
+    if edges.size > 0 and not np.all(np.isfinite(edges)):
+        raise ValueError("q_edges must contain only finite values")
+    if edges.size >= 2 and np.any(np.diff(edges) <= 0.0):
+        raise ValueError("q_edges must be strictly increasing")
+    if centres.size > 0 and not np.all(np.isfinite(centres)):
+        raise ValueError("sector_centers_deg must contain only finite values")
     n_q = int(edges.size - 1)
     n_s = int(centres.size)
-    half_width_tol = 0.5 * float(sector_width_deg) + 1e-12
+    half_width_tol = 0.5 * sec_width + 1e-12
 
     if qv.size == 0 or n_q <= 0 or n_s <= 0:
         req = _current_requested_backend(backend)
@@ -3684,24 +3871,29 @@ def gpu_bin_multi_sector_profiles(
                             if bool(cp.any(meas).item()):
                                 flat_m = s_rows[meas] * n_q + bin_vals[p_cols[meas]]
                                 vals_m = d_iv[p_cols[meas]]
-                                # Deterministic zero-atomic segmented reduction via stable radix sort + cumsum
+                                # Deterministic zero-atomic per-segment FP64 reduction after stable sort
                                 ord_m = cp.argsort(flat_m, kind="stable")
                                 sorted_bins = flat_m[ord_m]
-                                sorted_vals = vals_m[ord_m]
+                                sorted_vals = cp.ascontiguousarray(vals_m[ord_m], dtype=cp.float64)
                                 is_end = cp.empty(sorted_bins.size, dtype=cp.bool_)
                                 is_end[:-1] = sorted_bins[:-1] != sorted_bins[1:]
                                 is_end[-1] = True
-                                end_idx = cp.flatnonzero(is_end)
-                                csum = cp.cumsum(sorted_vals, dtype=cp.float64)
-                                seg_ends = csum[end_idx]
-                                seg_sums = cp.empty_like(seg_ends)
-                                seg_sums[0] = seg_ends[0]
-                                if end_idx.size > 1:
-                                    seg_sums[1:] = seg_ends[1:] - seg_ends[:-1]
-                                seg_cnts = cp.empty(end_idx.size, dtype=cp.int64)
-                                seg_cnts[0] = end_idx[0] + 1
-                                if end_idx.size > 1:
-                                    seg_cnts[1:] = end_idx[1:] - end_idx[:-1]
+                                end_idx = cp.ascontiguousarray(cp.flatnonzero(is_end), dtype=cp.int64)
+                                n_segs = int(end_idx.size)
+                                start_idx = cp.empty(n_segs, dtype=cp.int64)
+                                start_idx[0] = 0
+                                if n_segs > 1:
+                                    start_idx[1:] = end_idx[:-1] + 1
+                                seg_cnts = (end_idx - start_idx) + 1
+                                seg_sums = cp.empty(n_segs, dtype=cp.float64)
+                                seg_kernel = _get_cupy_segmented_sum_kernel(cp)
+                                threads = 128
+                                blocks = (n_segs + threads - 1) // threads
+                                seg_kernel(
+                                    (blocks,),
+                                    (threads,),
+                                    (sorted_vals, start_idx, end_idx, seg_sums, np.int64(n_segs)),
+                                )
                                 uniq_bins = cp.asnumpy(sorted_bins[end_idx]).astype(np.int64)
                                 cnt_arr = np.zeros(tot_sc, dtype=np.int64)
                                 sum_arr = np.zeros(tot_sc, dtype=np.float64)
@@ -3731,6 +3923,8 @@ def gpu_bin_multi_sector_profiles(
                 "device_name": policy.selected_device.name,
                 "fallback_reason": None,
             }
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             runtime_fallback = "cupy_runtime_error"
 
@@ -3775,6 +3969,8 @@ def gpu_bin_multi_sector_profiles(
                 "device_name": policy.selected_device.name,
                 "fallback_reason": None,
             }
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             runtime_fallback = "torch_cuda_runtime_error"
 
@@ -3874,6 +4070,8 @@ def gpu_bin_multi_sector_profiles(
                 "device_name": ocl_target_dev.name,
                 "fallback_reason": None,
             }
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             runtime_fallback = "opencl_runtime_error"
 
@@ -3914,6 +4112,9 @@ def gpu_azimuthal_harmonics(
 
     import numpy as np
 
+    q_lo, q_hi = _validate_q_bounds(q_min, q_max, allow_equal=True)
+    q_min = q_lo
+    q_max = q_hi
     img = np.ascontiguousarray(image, dtype=np.float64)
     qx_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qx, dtype=np.float64), img.shape))
     qy_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qy, dtype=np.float64), img.shape))
@@ -3965,31 +4166,41 @@ def gpu_azimuthal_harmonics(
         b4 = float(2.0 * moments[4] / count)
         a6 = float(2.0 * moments[5] / count)
         b6 = float(2.0 * moments[6] / count)
-        denom = abs(a0) if abs(a0) > 1e-30 else float("nan")
-        amp2 = math.hypot(a2, b2)
-        amp4 = math.hypot(a4, b4)
-        amp6 = math.hypot(a6, b6)
-        phi2 = (0.5 * math.degrees(math.atan2(b2, a2))) % 180.0
+        def _fin(v: float) -> float | None:
+            return float(v) if math.isfinite(v) else None
+
+        denom = abs(a0) if (math.isfinite(a0) and abs(a0) > 1e-30) else float("nan")
+        amp2 = math.hypot(a2, b2) if (math.isfinite(a2) and math.isfinite(b2)) else float("nan")
+        amp4 = math.hypot(a4, b4) if (math.isfinite(a4) and math.isfinite(b4)) else float("nan")
+        amp6 = math.hypot(a6, b6) if (math.isfinite(a6) and math.isfinite(b6)) else float("nan")
+        phi2 = (
+            (0.5 * math.degrees(math.atan2(b2, a2))) % 180.0
+            if (math.isfinite(a2) and math.isfinite(b2))
+            else float("nan")
+        )
         return {
             "n_pixels": int(count),
-            "a0": a0,
-            "a2_cos": a2,
-            "b2_sin": b2,
-            "a4_cos": a4,
-            "b4_sin": b4,
-            "a6_cos": a6,
-            "b6_sin": b6,
-            "A2": float(amp2 / denom) if math.isfinite(denom) else None,
-            "A4": float(amp4 / denom) if math.isfinite(denom) else None,
-            "A6": float(amp6 / denom) if math.isfinite(denom) else None,
-            "phi2_deg": float(phi2),
+            "a0": _fin(a0),
+            "a2_cos": _fin(a2),
+            "b2_sin": _fin(b2),
+            "a4_cos": _fin(a4),
+            "b4_sin": _fin(b4),
+            "a6_cos": _fin(a6),
+            "b6_sin": _fin(b6),
+            "A2": _fin(amp2 / denom) if math.isfinite(denom) else None,
+            "A4": _fin(amp4 / denom) if math.isfinite(denom) else None,
+            "A6": _fin(amp6 / denom) if math.isfinite(denom) else None,
+            "phi2_deg": _fin(phi2),
             "backend_used": used_backend,
             "device_name": eff_dev,
             "fallback_reason": fallback_reason,
         }
 
     policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
+    if img.size == 0:
+        use_gpu, dispatch_reason = False, "empty_input"
+    else:
+        use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
     runtime_fallback: str | None = None
     if use_gpu:
         if policy.effective_backend == "opencl" and policy.selected_device is not None:
@@ -4030,6 +4241,8 @@ def gpu_azimuthal_harmonics(
                     cl.enqueue_copy(rt.queue, out_m, b_mom)
                     rt.queue.finish()
                 return _package(int(out_c[0]), out_m, "opencl", device_name=policy.selected_device.name)
+            except _NON_FALLBACK_ERRORS:
+                raise
             except Exception:
                 runtime_fallback = "opencl_runtime_error"
         elif policy.effective_backend == "cupy" and policy.selected_device is not None:
@@ -4061,6 +4274,8 @@ def gpu_azimuthal_harmonics(
                         dtype=np.float64,
                     )
                 return _package(cnt, moments, "cupy", device_name=policy.selected_device.name)
+            except _NON_FALLBACK_ERRORS:
+                raise
             except Exception:
                 runtime_fallback = "cupy_runtime_error"
         elif policy.effective_backend == "torch_cuda" and policy.selected_device is not None:
@@ -4092,6 +4307,8 @@ def gpu_azimuthal_harmonics(
                     dtype=np.float64,
                 )
                 return _package(cnt, moments, "torch_cuda", device_name=policy.selected_device.name)
+            except _NON_FALLBACK_ERRORS:
+                raise
             except Exception:
                 runtime_fallback = "torch_cuda_runtime_error"
 
@@ -4141,15 +4358,39 @@ def gpu_masked_gaussian_smooth_2d(
     import numpy as np
     from scipy.ndimage import gaussian_filter
 
+    sig = _validate_finite_float("sigma", sigma, min_value=0.0)
     img = np.asarray(image, dtype=np.float64)
+    if img.ndim != 2:
+        raise ValueError(f"image must be a 2D array; got ndim={img.ndim}")
     val = np.asarray(valid_mask, dtype=bool)
-    weights = np.ascontiguousarray(val, dtype=np.float64)
-    weighted_img = np.ascontiguousarray(np.where(val, img, 0.0), dtype=np.float64)
-    sig = float(sigma)
+    if val.shape != img.shape:
+        raise ValueError(
+            f"valid_mask shape {val.shape!r} does not match image shape {img.shape!r}"
+        )
+    eff_valid = val & np.isfinite(img)
+    weights = np.ascontiguousarray(eff_valid, dtype=np.float64)
+    weighted_img = np.ascontiguousarray(np.where(eff_valid, img, 0.0), dtype=np.float64)
     rows, cols = int(img.shape[0]), int(img.shape[1])
     n_pixels = rows * cols
 
     policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
+    if n_pixels == 0 or sig == 0.0:
+        reason = "empty_input" if n_pixels == 0 else "zero_sigma_identity"
+        record_compute_execution(
+            "masked_gaussian_smooth_2d",
+            actual_backend="cpu",
+            requested_backend=policy.requested_backend,
+            device_name=None,
+            fallback_reason=reason,
+            n_pixels=n_pixels,
+        )
+        return {
+            "support": weights.copy(),
+            "numerator": weighted_img.copy(),
+            "backend_used": "cpu",
+            "device_name": None,
+            "fallback_reason": reason,
+        }
     use_gpu, dispatch_reason = _decide_gpu_dispatch(n_pixels, policy, force_gpu=force_gpu)
     runtime_fallback: str | None = None
 
@@ -4178,6 +4419,8 @@ def gpu_masked_gaussian_smooth_2d(
                     "device_name": policy.selected_device.name,
                     "fallback_reason": None,
                 }
+            except _NON_FALLBACK_ERRORS:
+                raise
             except Exception:
                 runtime_fallback = "cupy_runtime_error"
 
@@ -4253,6 +4496,8 @@ def gpu_masked_gaussian_smooth_2d(
                     "device_name": ocl_dev.name,
                     "fallback_reason": None,
                 }
+            except _NON_FALLBACK_ERRORS:
+                raise
             except Exception:
                 runtime_fallback = "opencl_runtime_error"
 
@@ -4355,12 +4600,18 @@ def gpu_sample_ellipse_azimuthal_profile(
 
     import numpy as np
 
-    a_val = float(a_semi)
-    b_val = a_val if b_semi is None else float(b_semi)
-    hb = float(half_band_q)
-    nb = int(n_bins)
-    if a_val <= 0.0 or b_val <= 0.0 or hb <= 0.0 or nb < 4:
-        raise ValueError("a_semi, b_semi, and half_band_q must be positive and n_bins >= 4")
+    a_val = _validate_finite_float("a_semi", a_semi, min_value=0.0, strict_min=True)
+    b_val = a_val if b_semi is None else _validate_finite_float(
+        "b_semi", b_semi, min_value=0.0, strict_min=True
+    )
+    theta_val = _validate_finite_float("theta_rad", theta_rad)
+    cx_val = _validate_finite_float("center_qx", center_qx)
+    cy_val = _validate_finite_float("center_qy", center_qy)
+    hb = _validate_finite_float("half_band_q", half_band_q, min_value=0.0, strict_min=True)
+    nb = _validate_positive_int("n_bins", n_bins, min_value=4)
+    theta_rad = theta_val
+    center_qx = cx_val
+    center_qy = cy_val
 
     img = np.ascontiguousarray(image, dtype=np.float64)
     qx_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(qx, dtype=np.float64), img.shape))
@@ -4371,7 +4622,10 @@ def gpu_sample_ellipse_azimuthal_profile(
         else np.ascontiguousarray(np.broadcast_to(np.asarray(valid_mask, dtype=bool), img.shape))
     )
     policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
+    if img.size == 0:
+        use_gpu, dispatch_reason = False, "empty_input"
+    else:
+        use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
     runtime_fallback: str | None = None
 
     if use_gpu:
@@ -4424,6 +4678,8 @@ def gpu_sample_ellipse_azimuthal_profile(
                     "device_name": policy.selected_device.name,
                     "fallback_reason": None,
                 }
+            except _NON_FALLBACK_ERRORS:
+                raise
             except Exception:
                 runtime_fallback = "cupy_runtime_error"
 
@@ -4504,6 +4760,8 @@ def gpu_sample_ellipse_azimuthal_profile(
                     "device_name": ocl_dev.name,
                     "fallback_reason": None,
                 }
+            except _NON_FALLBACK_ERRORS:
+                raise
             except Exception:
                 runtime_fallback = "opencl_runtime_error"
 
@@ -4582,15 +4840,19 @@ def pyfai_integrate1d(
 ) -> Any:
     """Run ``ai.integrate1d`` on discrete OpenCL GPU when available, else Cython CPU."""
 
-    req_backend = _current_requested_backend(backend)
+    npt_int = _validate_positive_int("npt", npt, min_value=1)
     n_pixels = int(getattr(data, "size", 0) or 0)
+    if hasattr(data, "size") and n_pixels == 0:
+        raise ValueError("data must be non-empty for pyFAI 1D integration")
+    req_backend = _current_requested_backend(backend)
     method, info = resolve_pyfai_method(dim=1, split=split, algo=algo, backend=backend, device=device)
+    ai_lock = _get_pyfai_integrator_lock(ai)
     fallback_reason: str | None = None
     if info["impl"] == "opencl":
         try:
-            with warnings.catch_warnings():
+            with ai_lock, warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                res = ai.integrate1d(data, int(npt), method=method, **kwargs)
+                res = ai.integrate1d(data, npt_int, method=method, **kwargs)
             record_compute_execution(
                 "pyfai_integrate1d",
                 actual_backend="opencl",
@@ -4599,11 +4861,14 @@ def pyfai_integrate1d(
                 n_pixels=n_pixels,
             )
             return res
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             fallback_reason = "pyfai_opencl_runtime_error"
     else:
         fallback_reason = "cpu_requested" if req_backend == "cpu" else "pyfai_opencl_unavailable"
-    res = ai.integrate1d(data, int(npt), method=(str(split), str(algo), "cython"), **kwargs)
+    with ai_lock:
+        res = ai.integrate1d(data, npt_int, method=(str(split), str(algo), "cython"), **kwargs)
     record_compute_execution(
         "pyfai_integrate1d",
         actual_backend="cpu",
@@ -4629,15 +4894,20 @@ def pyfai_integrate2d(
 ) -> Any:
     """Run ``ai.integrate2d`` on discrete OpenCL GPU when available, else Cython CPU."""
 
-    req_backend = _current_requested_backend(backend)
+    npt_r = _validate_positive_int("npt_rad", npt_rad, min_value=1)
+    npt_a = _validate_positive_int("npt_azim", npt_azim, min_value=1)
     n_pixels = int(getattr(data, "size", 0) or 0)
+    if hasattr(data, "size") and n_pixels == 0:
+        raise ValueError("data must be non-empty for pyFAI 2D integration")
+    req_backend = _current_requested_backend(backend)
     method, info = resolve_pyfai_method(dim=2, split=split, algo=algo, backend=backend, device=device)
+    ai_lock = _get_pyfai_integrator_lock(ai)
     fallback_reason: str | None = None
     if info["impl"] == "opencl":
         try:
-            with warnings.catch_warnings():
+            with ai_lock, warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                res = ai.integrate2d(data, int(npt_rad), int(npt_azim), method=method, **kwargs)
+                res = ai.integrate2d(data, npt_r, npt_a, method=method, **kwargs)
             record_compute_execution(
                 "pyfai_integrate2d",
                 actual_backend="opencl",
@@ -4646,13 +4916,16 @@ def pyfai_integrate2d(
                 n_pixels=n_pixels,
             )
             return res
+        except _NON_FALLBACK_ERRORS:
+            raise
         except Exception:
             fallback_reason = "pyfai_opencl_runtime_error"
     else:
         fallback_reason = "cpu_requested" if req_backend == "cpu" else "pyfai_opencl_unavailable"
-    res = ai.integrate2d(
-        data, int(npt_rad), int(npt_azim), method=(str(split), str(algo), "cython"), **kwargs
-    )
+    with ai_lock:
+        res = ai.integrate2d(
+            data, npt_r, npt_a, method=(str(split), str(algo), "cython"), **kwargs
+        )
     record_compute_execution(
         "pyfai_integrate2d",
         actual_backend="cpu",
@@ -4683,6 +4956,8 @@ def pyfai_integrate2d_batch(
     Cython CPU fallback per frame.
     """
 
+    npt_r = _validate_positive_int("npt_rad", npt_rad, min_value=1)
+    npt_a = _validate_positive_int("npt_azim", npt_azim, min_value=1)
     frame_list = list(frames)
     if not frame_list:
         return []
@@ -4700,14 +4975,15 @@ def pyfai_integrate2d_batch(
     cur_backend = backend
     while idx < len(frame_list):
         end = min(len(frame_list), idx + chunk_sz)
+        batch_results: list[Any] = []
         try:
             for f in frame_list[idx:end]:
-                results.append(
+                batch_results.append(
                     pyfai_integrate2d(
                         ai,
                         f,
-                        npt_rad,
-                        npt_azim,
+                        npt_r,
+                        npt_a,
                         split=split,
                         algo=algo,
                         backend=cur_backend,
@@ -4715,11 +4991,14 @@ def pyfai_integrate2d_batch(
                         **kwargs,
                     )
                 )
+            results.extend(batch_results)
             idx = end
         except MemoryError:
             if chunk_sz > 1:
                 chunk_sz = max(1, chunk_sz // 2)
                 continue
+            if cur_backend == "cpu":
+                raise
             cur_backend = "cpu"
     return results
 

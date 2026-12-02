@@ -1061,7 +1061,7 @@ def _support_violation_q(
     # Rectangle-boundary sinusoid roots are the primary penalty candidates.
     for rectangle in rectangles:
         origin = np.asarray(rectangle["frame_origin_q"], dtype=float)
-        for axis_name, axis, bounds in (
+        for _axis_name, axis, bounds in (
             ("tangent", np.asarray(rectangle["tangent_q"], dtype=float), rectangle["tangent_bounds"]),
             ("normal", np.asarray(rectangle["normal_q"], dtype=float), rectangle["normal_bounds"]),
         ):

@@ -251,7 +251,7 @@ def uncertainty_provenance(
         }
         try:
 
-            def read_reference_schema() -> tuple[str, list[dict[str, Any]]]:
+            def read_reference_schema(_resolved: Path = resolved) -> tuple[str, list[dict[str, Any]]]:
                 from ..io import DataIOError, _import_h5py
 
                 try:
@@ -259,7 +259,7 @@ def uncertainty_provenance(
                 except (ImportError, DataIOError):
                     return "h5py_unavailable", []
                 rows: list[dict[str, Any]] = []
-                with h5py.File(resolved, "r") as handle:
+                with h5py.File(_resolved, "r") as handle:
                     group_path = "entry/data/uncertainty"
                     group = handle.get(group_path)
                     if group is None:

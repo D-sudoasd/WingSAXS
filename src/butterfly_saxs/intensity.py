@@ -1249,15 +1249,22 @@ def fit_intensity_model(
         obs = values_obs[selected]
         xsel, ysel = qx[selected], qy[selected]
 
-        def residual_fn(vector: np.ndarray) -> np.ndarray:
+        def residual_fn(
+            vector: np.ndarray,
+            _values: Any = values,
+            _xsel: np.ndarray = xsel,
+            _ysel: np.ndarray = ysel,
+            _obs: np.ndarray = obs,
+            _selected: np.ndarray = selected,
+        ) -> np.ndarray:
             raise_if_cancelled(cancel_event, "intensity:residual")
             candidate = _candidate_parameter_values(
-                initial, values, names, vector, explicit_bounds=bounds
+                initial, _values, names, vector, explicit_bounds=bounds
             )
             predicted = np.asarray(
                 double_ellipse_intensity(
-                    xsel,
-                    ysel,
+                    _xsel,
+                    _ysel,
                     candidate,
                     reference_axis_deg=reference_axis_deg,
                 ),
@@ -1265,7 +1272,7 @@ def fit_intensity_model(
             )
             # Robust loss handles occasional beam-stop/hot-pixel remnants;
             # deterministic weighting remains stable across repeated runs.
-            return scaled_residual(predicted - obs, selected)
+            return scaled_residual(predicted - _obs, _selected)
 
         starts = _multistart_vectors(names, current, lower_arr, upper_arr, multistart)
         scale_candidates: list[tuple[int, Any, np.ndarray, dict[str, Any], float]] = []

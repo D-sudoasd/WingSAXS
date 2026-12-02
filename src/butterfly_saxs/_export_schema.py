@@ -559,7 +559,7 @@ def _parameters(value: Any) -> list[dict[str, Any]]:
                 uncertainty = getattr(spec, "uncertainty", _MISSING)
                 fixed = getattr(spec, "is_fixed", _MISSING)
                 if fixed is _MISSING and hasattr(spec, "vary"):
-                    fixed = not bool(getattr(spec, "vary"))
+                    fixed = not bool(spec.vary)
                 unit = getattr(spec, "unit", _MISSING)
                 flags = getattr(spec, "flags", _MISSING)
                 if flags is _MISSING and getattr(spec, "is_tied", False):

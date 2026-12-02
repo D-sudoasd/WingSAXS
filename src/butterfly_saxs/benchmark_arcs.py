@@ -579,7 +579,7 @@ def generate_arc_case(
         col_pixel_q = np.hypot(qx_col, qy_col)
         local_pixel_q = np.concatenate((row_pixel_q[np.isfinite(row_pixel_q)], col_pixel_q[np.isfinite(col_pixel_q)]))
         width = max(0.010, float(np.median(local_pixel_q)) * 0.80 if local_pixel_q.size else 0.010)
-        for branch_index, (branch, values) in enumerate(branch_settings.items()):
+        for _branch_index, (branch, values) in enumerate(branch_settings.items()):
             if spec.missing_branch and branch == "minus":
                 truth["branches"][branch] = {"present": False, "sides": [], "reason": "branch_absent_by_generator"}
                 continue

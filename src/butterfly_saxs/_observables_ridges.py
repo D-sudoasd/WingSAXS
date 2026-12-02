@@ -1184,7 +1184,7 @@ def _annotate_azimuthal_tracks(
             labels = np.zeros(angles.size, dtype=int)
         elif centres[1] < centres[0]:
             labels = 1 - labels
-    for point, label in zip(points, labels):
+    for point, label in zip(points, labels, strict=True):
         point.branch_id = int(label)
         point.metadata["branch_id"] = int(label)
 
@@ -2027,7 +2027,7 @@ def measure_radial_ridges(
             points.append(point)
 
     if lobe_metrics:
-        for angle, point in zip(angle_array, points):
+        for angle, point in zip(angle_array, points, strict=True):
             distances = [_wrap_distance(float(angle), lobe.angle) for lobe in lobe_metrics]
             nearest = int(np.argmin(distances))
             nearest_lobe = lobe_metrics[nearest]

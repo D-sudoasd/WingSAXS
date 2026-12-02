@@ -248,7 +248,7 @@ def _valid_vertices(scene: Any) -> bool:
     if status in {"unavailable", "stale", "failed", "error"}:
         return False
     try:
-        vertices = np.asarray(getattr(scene, "vertices"), dtype=float)
+        vertices = np.asarray(scene.vertices, dtype=float)
     except (TypeError, ValueError, AttributeError):
         return False
     return vertices.ndim == 3 and vertices.shape[1:] == (8, 3) and len(vertices) > 0 and bool(np.all(np.isfinite(vertices)))
@@ -751,7 +751,7 @@ def _sequence_figure(frames: Sequence[Mapping[str, Any]], *, title: str) -> Figu
     rows = len(panel_data)
     fig = _attach_agg(Figure(figsize=(9.5, max(3.1, 2.65 * rows)), dpi=160, layout="constrained", facecolor="white"))
     axes = [fig.add_subplot(rows, 1, index + 1) for index in range(rows)]
-    for index, (ax, item) in enumerate(zip(axes, panel_data)):
+    for _index, (ax, item) in enumerate(zip(axes, panel_data, strict=True)):
         label, unit, kind = item["label"], item["unit"], item["kind"]
         if kind == "observed":
             for branch, values in item["raw"].items():

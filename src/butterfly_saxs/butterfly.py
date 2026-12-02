@@ -787,7 +787,7 @@ def _holdout_prediction(
     diagnostics: list[dict[str, Any]] = []
     distances: list[float] = []
     invalid_ids: list[Any] = []
-    for index, (point_id, row) in enumerate(zip(expected_ids, ordered_rows)):
+    for _index, (point_id, row) in enumerate(zip(expected_ids, ordered_rows, strict=False)):
         normalized = dict(row) if isinstance(row, Mapping) else {}
         normalized["point_id"] = point_id
         reasons: list[str] = []
