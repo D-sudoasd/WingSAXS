@@ -20,7 +20,12 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from .compute import pyfai_integrate1d, pyfai_integrate2d, resolve_pyfai_method
+from .compute import (
+    pyfai_integrate1d,
+    pyfai_integrate2d,
+    pyfai_integrate2d_batch,
+    resolve_pyfai_method,
+)
 
 
 class GeometryError(ValueError):
@@ -846,6 +851,7 @@ __all__ = [
     "pixel_qmap",
     "pyfai_integrate1d",
     "pyfai_integrate2d",
+    "pyfai_integrate2d_batch",
     "qmap_from_poni",
     "q_map_from_poni",
     "resolve_pyfai_method",

@@ -747,9 +747,11 @@ def _surface_curvature_field(
     # Normalized convolution prevents masked pixels from being interpreted as
     # zero intensity.  The support field is retained so mask edges cannot be
     # mistaken for physical ridges after smoothing.
-    weights = valid_domain.astype(float)
-    support = gaussian_filter(weights, sigma=sigma, mode="nearest")
-    numerator = gaussian_filter(np.where(valid_domain, image, 0.0), sigma=sigma, mode="nearest")
+    from .compute import gpu_masked_gaussian_smooth_2d
+
+    smoothed = gpu_masked_gaussian_smooth_2d(image, valid_domain, sigma=sigma)
+    support = smoothed["support"]
+    numerator = smoothed["numerator"]
     smooth = np.divide(
         numerator,
         support,

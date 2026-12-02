@@ -153,9 +153,11 @@ def _scaled_surface_field(
 ) -> _CurvatureField:
     if gaussian_filter is None:  # pragma: no cover
         raise RuntimeError("ridge tracing requires scipy.ndimage")
-    weights = valid.astype(float)
-    support = gaussian_filter(weights, sigma=float(sigma), mode="nearest")
-    numerator = gaussian_filter(np.where(valid, image, 0.0), sigma=float(sigma), mode="nearest")
+    from ..compute import gpu_masked_gaussian_smooth_2d
+
+    smoothed = gpu_masked_gaussian_smooth_2d(image, valid, sigma=float(sigma))
+    support = smoothed["support"]
+    numerator = smoothed["numerator"]
     smooth = np.divide(numerator, support, out=np.full_like(image, np.nan, dtype=float), where=support > 1e-8)
     finite_smooth = np.isfinite(smooth) & (support > 1e-8)
     fill = float(np.nanmedian(smooth[finite_smooth])) if np.any(finite_smooth) else 0.0
