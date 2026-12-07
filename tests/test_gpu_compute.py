@@ -194,12 +194,67 @@ def test_discrete_nvidia_strictly_outranks_amd_gfx1036_igpu_and_supports_rtx_506
     assert select_gpu_device([igpu, intel_igpu, rtx_5060_ti], "auto") == rtx_5060_ti
     assert select_gpu_device([igpu, rtx_5060_ti], "5060") == rtx_5060_ti
     assert select_gpu_device([igpu, rtx_5060_ti], "2:0") == rtx_5060_ti
+    assert select_gpu_device([igpu, rtx_5060_ti], "NVIDIA CUDA:0") == rtx_5060_ti
+    assert select_gpu_device([igpu, rtx_5060_ti], "1:0") is None
+    assert select_gpu_device([igpu, rtx_5060_ti], "0:0") == igpu
+
+    # Malformed colon selectors MUST return None rather than substring-matching ":"
+    colon_named = GPUDeviceInfo(
+        backend="opencl",
+        name="PCI:0 Test Device",
+        vendor="Test",
+        platform_name="OpenCL:0",
+        platform_index=0,
+        device_index=0,
+        compute_units=16,
+        memory_mb=4096,
+        fp64=True,
+        is_discrete=True,
+    )
+    for bad_sel in (":", "0:", ":0", "0:bad", "a:b:0"):
+        assert select_gpu_device([colon_named, rtx_5060_ti], bad_sel) is None
 
     # On an iGPU-only system, auto NEVER picks 1-CU gfx1036 (returns None -> CPU fallback),
     # while an explicit selector can still target it if requested.
     assert select_gpu_device([igpu, intel_igpu], "auto") is None
     assert select_gpu_device([igpu, intel_igpu], "0:0") == igpu
     assert select_gpu_device([igpu, intel_igpu], "gfx1036") == igpu
+
+    # Positional integer "1" on 1-discrete + 1-igpu host (both device_index=0) must NOT
+    # fall back positionally or substring-match "1" inside "gfx1036".
+    ocl_rtx = GPUDeviceInfo(
+        backend="opencl",
+        name="NVIDIA GeForce RTX 5060 Ti",
+        vendor="NVIDIA Corporation",
+        platform_name="NVIDIA CUDA",
+        platform_index=0,
+        device_index=0,
+        compute_units=36,
+        memory_mb=16384,
+        fp64=True,
+        is_discrete=True,
+        is_integrated=False,
+        is_nvidia=True,
+    )
+    ocl_igpu = GPUDeviceInfo(
+        backend="opencl",
+        name="gfx1036",
+        vendor="Advanced Micro Devices, Inc.",
+        platform_name="AMD Accelerated Parallel Processing",
+        platform_index=1,
+        device_index=0,
+        compute_units=1,
+        memory_mb=36899,
+        fp64=True,
+        is_discrete=False,
+        is_integrated=True,
+        is_nvidia=False,
+    )
+    assert select_gpu_device([ocl_rtx, ocl_igpu], "1", allow_integrated_auto=False) is None
+    assert select_gpu_device([ocl_rtx, ocl_igpu], "1", allow_integrated_auto=True) is None
+    assert select_gpu_device([ocl_rtx, ocl_igpu], "0", allow_integrated_auto=False) == ocl_rtx
+    assert select_gpu_device([ocl_rtx, ocl_igpu], "1:0", allow_integrated_auto=False) == ocl_igpu
+    assert select_gpu_device([ocl_rtx, ocl_igpu], "1036", allow_integrated_auto=False) == ocl_igpu
 
 
 def test_blackwell_sm120_arch_mismatch_falls_back_gracefully_to_opencl_and_cpu() -> None:
@@ -696,11 +751,35 @@ def test_doctor_compute_checks_and_benchmark_json_contract(capsys: pytest.Captur
         assert metrics["max_abs_diff"] is not None
         assert metrics["max_abs_diff"] < 1e-3
 
-    # Also verify `bsaxs doctor --benchmark` CLI route
-    assert cli_main(["doctor", "--benchmark", "--benchmark-shape", "128x128", "--compute", "cpu"]) == 0
+    # Also verify `bsaxs doctor --benchmark` CLI route & --repeats 5 support
+    assert (
+        cli_main(
+            ["doctor", "--benchmark", "--benchmark-shape", "128x128", "--compute", "cpu"]
+        )
+        == 0
+    )
     text_out = capsys.readouterr().out
     assert "Live 2D SAXS Benchmark" in text_out
     assert "CPU Cores" in text_out
+
+    assert (
+        cli_main(
+            [
+                "doctor",
+                "--json",
+                "--benchmark",
+                "--benchmark-shape",
+                "128x128",
+                "--repeats",
+                "5",
+                "--compute",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    rep_payload = json.loads(capsys.readouterr().out)
+    assert rep_payload["benchmark"]["repeats"] == 5
 
 
 # ---------------------------------------------------------------------------
@@ -1480,3 +1559,352 @@ def test_multithreaded_opencl_cupy_and_pyfai_concurrency() -> None:
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         list(pool.map(_worker, range(12)))
+
+
+def test_zero_dll_cpu_isolation_and_saxs_workers_zero_alignment() -> None:
+    """SAXS_COMPUTE_BACKEND=cpu must never import cupy/torch/pyopencl via compute or pyfai dispatch."""
+
+    env = dict(os.environ)
+    env[compute.ENV_COMPUTE_BACKEND] = "cpu"
+    env[compute.ENV_WORKERS] = "0"
+    probe_code = (
+        "import json, sys, numpy as np\n"
+        "from butterfly_saxs import compute\n"
+        "pol = compute.resolve_compute_policy()\n"
+        "w_env = compute.resolve_workers('auto')\n"
+        "w_zero = compute.resolve_workers(0, allow_zero_auto=True)\n"
+        "arr = np.ones((64, 64), dtype=np.float32)\n"
+        "qx, qy = np.meshgrid(np.linspace(-1.0, 1.0, 64), np.linspace(-1.0, 1.0, 64))\n"
+        "compute.gpu_bin_sector_profile(arr, qx, qy, q_min=0.1, q_max=0.9, n_q=8, force_gpu=True)\n"
+        "compute.gpu_polar_bin_2d(arr, np.hypot(qx, qy), np.arctan2(qy, qx), np.ones_like(arr, dtype=bool), q_min=0.1, q_max=0.9, n_q=8, n_angle=16, force_gpu=True)\n"
+        "method, info = compute.resolve_pyfai_method(dim=2)\n"
+        "loaded_compute = [m for m in ('cupy', 'torch', 'pyopencl') if m in sys.modules]\n"
+        "print(json.dumps({'backend': pol.effective_backend, 'impl': info['impl'], 'w_env': w_env, 'w_zero': w_zero, 'loaded': loaded_compute}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    data = json.loads(proc.stdout.strip())
+    assert data["backend"] == "cpu"
+    assert data["impl"] == "cython"
+    assert data["w_env"] >= 1
+    assert data["w_env"] == data["w_zero"]
+    assert data["loaded"] == []
+
+    env_silx = dict(env)
+    env_silx["SILX_OPENCL"] = "0"
+    probe_pyfai = (
+        "import json, sys, numpy as np\n"
+        "from pyFAI.integrator.azimuthal import AzimuthalIntegrator\n"
+        "from butterfly_saxs import compute\n"
+        "arr = np.ones((64, 64), dtype=np.float32)\n"
+        "ai = AzimuthalIntegrator(dist=1.0, poni1=0.01, poni2=0.01, pixel1=172e-6, pixel2=172e-6, wavelength=1e-10)\n"
+        "compute.pyfai_integrate2d(ai, arr, 16, 12)\n"
+        "loaded = [m for m in ('cupy', 'torch', 'pyopencl') if m in sys.modules]\n"
+        "print(json.dumps({'loaded': loaded}))\n"
+    )
+    proc_pf = subprocess.run(
+        [sys.executable, "-c", probe_pyfai],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env_silx,
+    )
+    assert json.loads(proc_pf.stdout.strip())["loaded"] == []
+
+    with pytest.raises(ValueError):
+        compute.resolve_workers(0, allow_zero_auto=False)
+    with pytest.raises(ValueError):
+        compute.normalize_compute_backend("invalid_backend_xyz")
+
+
+@pytest.mark.skipif(not _has_live_discrete_gpu(), reason="No live discrete GPU available")
+def test_live_cupy_bincount_float64_high_occupancy_parity() -> None:
+    """Verify CuPy cp.bincount(..., weights=...) float64 parity vs OpenCL and CPU under high occupancy."""
+
+    caps = detect_compute_capabilities(force_refresh=True)
+    if not (caps.cupy_usable and caps.selected_opencl_device is not None):
+        pytest.skip("Both CuPy and OpenCL discrete GPU required for cross-backend parity")
+
+    rng = np.random.default_rng(123)
+    h, w = 1024, 1024
+    yy, xx = np.mgrid[-h // 2 : h - h // 2, -w // 2 : w - w // 2].astype(np.float64)
+    qx = xx * 0.003
+    qy = yy * 0.003
+    q_arr = np.hypot(qx, qy)
+    ang_arr = np.arctan2(qy, qx)
+    img = (
+        100.0
+        + 1e5 * np.exp(-0.5 * ((q_arr - 0.8) / 0.12) ** 2) * (1.0 + 0.4 * np.cos(2.0 * ang_arr))
+        + rng.normal(0.0, 2.0, size=(h, w))
+    )
+    valid = np.ones((h, w), dtype=bool)
+    valid[h // 2 - 16 : h // 2 + 16, w // 2 - 16 : w // 2 + 16] = False
+
+    cases = [
+        (
+            "intensity",
+            lambda bk: gpu_bin_sector_profile(
+                img, qx, qy, q_min=0.1, q_max=1.5, n_q=16, valid_mask=valid, backend=bk, force_gpu=True
+            ),
+        ),
+        (
+            "intensity",
+            lambda bk: gpu_bin_azimuthal_profile(
+                img, qx, qy, q_min=0.1, q_max=1.5, n_bins=36, valid_mask=valid, backend=bk, force_gpu=True
+            ),
+        ),
+        (
+            "profile",
+            lambda bk: gpu_polar_bin_2d(
+                img, q_arr, ang_arr, valid, q_min=0.1, q_max=1.5, n_q=10, n_angle=18, backend=bk, force_gpu=True
+            ),
+        ),
+        (
+            "intensity",
+            lambda bk: compute.gpu_sample_ellipse_azimuthal_profile(
+                img, qx, qy, a_semi=0.85, b_semi=0.65, theta_rad=0.35, half_band_q=0.15, n_bins=36,
+                valid_mask=valid, backend=bk, force_gpu=True,
+            ),
+        ),
+    ]
+    for field, runner in cases:
+        r_cpu = runner("cpu")
+        r_cu = runner("cuda")
+        r_ocl = runner("opencl")
+        assert r_cu["backend_used"] == "cupy"
+        assert r_ocl["backend_used"] == "opencl"
+        np.testing.assert_array_equal(r_cu["counts"], r_cpu["counts"])
+        np.testing.assert_array_equal(r_ocl["counts"], r_cpu["counts"])
+        np.testing.assert_allclose(r_cu[field], r_cpu[field], rtol=1e-12, atol=1e-10, equal_nan=True)
+        np.testing.assert_allclose(r_cu["sums"], r_cpu["sums"], rtol=1e-12, atol=1e-8)
+        np.testing.assert_allclose(r_cu[field], r_ocl[field], rtol=1e-12, atol=1e-10, equal_nan=True)
+
+
+def test_explicit_gpu_request_propagates_non_oom_errors_while_preserving_oom_and_auto_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit CUDA/OpenCL backends or explicit non-'auto' devices must surface non-OOM
+    runtime errors loudly instead of silently falling back to CPU, while best-effort
+    'auto'/'gpu' (device='auto') and OOM/CL_OUT_OF_RESOURCES still degrade cleanly."""
+
+    import sys
+    import types
+    import scipy.ndimage  # noqa: F401 - pre-import before sys.modules patching
+
+    image, qx, qy, valid = _make_synthetic_2d_frame((64, 64), seed=71)
+    q_arr = np.hypot(qx, qy)
+    ang_arr = np.arctan2(qy, qx)
+    in_win = (q_arr >= 0.2) & (q_arr <= 0.8)
+    qv = q_arr[in_win]
+    av = np.mod(np.degrees(ang_arr[in_win]), 360.0)
+    iv = image[in_win]
+    fv = valid[in_win] & np.isfinite(iv)
+    q_edges = np.linspace(0.2, 0.8, 17, dtype=np.float64)
+    centres = np.arange(0.0, 360.0, 45.0, dtype=np.float64)
+
+    cupy_gpu = GPUDeviceInfo(
+        backend="cupy",
+        name="NVIDIA GeForce Test CuPy GPU",
+        vendor="NVIDIA Corporation",
+        platform_name="CUDA",
+        platform_index=0,
+        device_index=0,
+        compute_units=36,
+        memory_mb=16384,
+        fp64=True,
+        is_discrete=True,
+        is_integrated=False,
+        is_nvidia=True,
+        compute_capability=(12, 0),
+    )
+    ocl_gpu = GPUDeviceInfo(
+        backend="opencl",
+        name="NVIDIA GeForce Test OpenCL GPU",
+        vendor="NVIDIA Corporation",
+        platform_name="NVIDIA CUDA",
+        platform_index=0,
+        device_index=0,
+        compute_units=36,
+        memory_mb=16384,
+        fp64=True,
+        is_discrete=True,
+        is_integrated=False,
+        is_nvidia=True,
+    )
+    fake_caps = ComputeCapabilities(
+        physical_cores=8,
+        logical_cores=16,
+        cpu_model="CPU",
+        recommended_workers=8,
+        cupy_available=True,
+        cupy_usable=True,
+        cupy_version="14.2.0",
+        cupy_error=None,
+        cupy_devices=(cupy_gpu,),
+        torch_available=False,
+        torch_cuda_available=False,
+        torch_cuda_usable=False,
+        torch_version=None,
+        torch_cuda_version=None,
+        torch_arch_list=(),
+        torch_error=None,
+        torch_devices=(),
+        pyopencl_available=True,
+        pyopencl_version="2026.1.5",
+        pyopencl_error=None,
+        opencl_devices=(ocl_gpu,),
+        selected_opencl_device=ocl_gpu,
+        rejected_igpu_devices=(),
+        pyfai_available=True,
+        pyfai_version="2026.5.0",
+        pyfai_opencl_available=True,
+        preferred_backend="cupy",
+        blackwell_sm120_ready=True,
+        blackwell_readiness_notes=(),
+    )
+
+    err_holder: dict[str, BaseException] = {"exc": RuntimeError("non-OOM default")}
+
+    class _DevCtx:
+        def __init__(self, _idx: int) -> None:
+            pass
+
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    fake_cupy = types.ModuleType("cupy")
+    fake_cupy.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        Device=_DevCtx,
+        runtime=types.SimpleNamespace(memGetInfo=lambda: (8 * 1024**3, 16 * 1024**3)),
+    )
+
+    def _cp_asarray(*_args: Any, **_kwargs: Any) -> Any:
+        raise err_holder["exc"]
+
+    fake_cupy.asarray = _cp_asarray  # type: ignore[attr-defined]
+    fake_cupyx = types.ModuleType("cupyx")
+    fake_cupyx_scipy = types.ModuleType("cupyx.scipy")
+    fake_cupyx_ndimage = types.ModuleType("cupyx.scipy.ndimage")
+    fake_cupyx_ndimage.gaussian_filter = _cp_asarray  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "cupy", fake_cupy)
+    monkeypatch.setitem(sys.modules, "cupyx", fake_cupyx)
+    monkeypatch.setitem(sys.modules, "cupyx.scipy", fake_cupyx_scipy)
+    monkeypatch.setitem(sys.modules, "cupyx.scipy.ndimage", fake_cupyx_ndimage)
+    monkeypatch.setattr(compute, "detect_compute_capabilities", lambda *, force_refresh=False: fake_caps)
+
+    def _ocl_boom(_dev: GPUDeviceInfo) -> Any:
+        raise err_holder["exc"]
+
+    monkeypatch.setattr(compute, "_get_opencl_runtime", _ocl_boom)
+    monkeypatch.setenv(compute.ENV_GPU_MIN_PIXELS, "1")
+
+    class _MockPyFAI:
+        def integrate1d(self, data: Any, npt: int, **kwargs: Any) -> Any:
+            method = kwargs.get("method")
+            if isinstance(method, tuple) and len(method) >= 3 and method[2] == "opencl":
+                raise err_holder["exc"]
+            return {"kind": "1d", "shape": data.shape, "npt": npt}
+
+        def integrate2d(self, data: Any, npt_rad: int, npt_azim: int, **kwargs: Any) -> Any:
+            method = kwargs.get("method")
+            if isinstance(method, tuple) and len(method) >= 3 and method[2] == "opencl":
+                raise err_holder["exc"]
+            return {"kind": "2d", "shape": data.shape, "npt": (npt_rad, npt_azim)}
+
+    fake_ai = _MockPyFAI()
+
+    def _all_invocations() -> list[tuple[str, Any]]:
+        return [
+            (
+                "sector",
+                lambda: gpu_bin_sector_profile(
+                    image, qx, qy, q_min=0.2, q_max=0.8, n_q=16, valid_mask=valid, force_gpu=True
+                ),
+            ),
+            (
+                "azimuthal",
+                lambda: gpu_bin_azimuthal_profile(
+                    image, qx, qy, q_min=0.2, q_max=0.8, n_bins=36, valid_mask=valid, force_gpu=True
+                ),
+            ),
+            (
+                "polar",
+                lambda: gpu_polar_bin_2d(
+                    image, q_arr, ang_arr, valid, q_min=0.2, q_max=0.8, n_q=8, n_angle=18, force_gpu=True
+                ),
+            ),
+            (
+                "multi_sector",
+                lambda: gpu_bin_multi_sector_profiles(
+                    qv, av, iv, fv, q_edges=q_edges, sector_centers_deg=centres, sector_width_deg=15.0, force_gpu=True
+                ),
+            ),
+            (
+                "harmonics",
+                lambda: gpu_azimuthal_harmonics(
+                    image, qx, qy, q_min=0.2, q_max=0.8, valid_mask=valid, force_gpu=True
+                ),
+            ),
+            (
+                "gaussian",
+                lambda: compute.gpu_masked_gaussian_smooth_2d(
+                    image, valid, sigma=1.5, force_gpu=True
+                ),
+            ),
+            (
+                "ellipse",
+                lambda: compute.gpu_sample_ellipse_azimuthal_profile(
+                    image, qx, qy, a_semi=0.5, b_semi=0.5, half_band_q=0.1, n_bins=36, valid_mask=valid, force_gpu=True
+                ),
+            ),
+            ("pyfai_1d", lambda: compute.pyfai_integrate1d(fake_ai, image, 16)),
+            ("pyfai_2d", lambda: compute.pyfai_integrate2d(fake_ai, image, 16, 18)),
+            ("pyfai_2d_batch", lambda: compute.pyfai_integrate2d_batch(fake_ai, [image], 16, 18)),
+        ]
+
+    # 1. Explicit backend/device + non-OOM RuntimeError MUST propagate across all kernels & pyFAI.
+    explicit_non_oom_cases = [
+        ("cuda", "0", RuntimeError("CUDA non-OOM invalid arg")),
+        ("opencl", "0:0", RuntimeError("CL non-OOM invalid kernel")),
+        ("gpu", "0:0", RuntimeError("explicit device non-OOM failure")),
+        ("auto", "0:0", RuntimeError("explicit device non-OOM failure")),
+    ]
+    for req_backend, req_device, exc in explicit_non_oom_cases:
+        err_holder["exc"] = exc
+        with use_compute_policy(backend=req_backend, device=req_device):
+            for name, fn in _all_invocations():
+                with pytest.raises(RuntimeError) as exc_info:
+                    fn()
+                assert str(exc) in str(exc_info.value), (req_backend, req_device, name)
+
+    # 2. Best-effort backend="gpu" or "auto" with device="auto" falls back cleanly to CPU.
+    for req_backend in ("gpu", "auto"):
+        err_holder["exc"] = RuntimeError("transient non-OOM kernel error")
+        with use_compute_policy(backend=req_backend, device="auto"):
+            for name, fn in _all_invocations():
+                res = fn()
+                if isinstance(res, dict) and "backend_used" in res:
+                    assert res["backend_used"] == "cpu", (req_backend, name)
+
+    # 3. OOM / CL_OUT_OF_RESOURCES on explicit backend/device falls back cleanly to CPU.
+    oom_cases = [
+        ("cuda", "0", RuntimeError("CUDA_ERROR_OUT_OF_MEMORY")),
+        ("opencl", "0:0", RuntimeError("simulated CL_OUT_OF_RESOURCES runtime error")),
+        ("opencl", "0:0", MemoryError("CL_MEM_OBJECT_ALLOCATION_FAILURE")),
+    ]
+    for req_backend, req_device, exc in oom_cases:
+        err_holder["exc"] = exc
+        with use_compute_policy(backend=req_backend, device=req_device):
+            for name, fn in _all_invocations():
+                res = fn()
+                if isinstance(res, dict) and "backend_used" in res:
+                    assert res["backend_used"] == "cpu", (req_backend, req_device, name, exc)

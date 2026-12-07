@@ -39,6 +39,9 @@ dependencies = [
 [project.optional-dependencies]
 ui = ["PySide6>=6.8,<6.12", "pyqtgraph>=0.13.7"]
 hdf5 = ["h5py>=3.10"]
+# For native CUDA acceleration (e.g. RTX 5060 Ti Blackwell sm_120) alongside OpenCL,
+# install the matching CuPy wheel in the project venv:
+#   pip install "cupy-cuda13x[ctk]>=14.0"
 gpu = ["pyopencl>=2024.1"]
 dev = [
   "pytest>=8",

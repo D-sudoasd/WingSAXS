@@ -13,7 +13,11 @@ py -3.13 -m venv .venv-project
   -c constraints\validation-py311-313.txt -e ".[all]"
 ```
 
-也可使用 `.venv` 或 `venv`。Windows 启动器依次查找 `.venv-project`、`.venv`、`venv`，最后才使用 `PATH` 中的 `python`，从而避免 README 安装方式与桌面启动方式不一致。
+也可使用 `.venv` 或 `venv`。Windows 启动器依次查找 `.venv-project`、`.venv`、`venv`，最后才使用 `PATH` 中的 `python`，从而避免 README 安装方式与桌面启动方式不一致。若希望在 `.venv-project` 中同时启用原生 CUDA（CuPy，已实测兼容 RTX 5060 Ti / `numpy<2.6,>=2.0`）与 OpenCL，可在安装 `.[all]` 后追加：
+
+```powershell
+.\.venv-project\Scripts\python.exe -m pip install "cupy-cuda13x[ctk]>=14.0"
+```
 
 ## 2. 启动前诊断
 
@@ -33,6 +37,7 @@ bsaxs-doctor --require-ui
 ```powershell
 bsaxs-doctor --require-ui --json
 bsaxs doctor --json
+bsaxs-doctor --require-ui --benchmark --repeats 5
 ```
 
 `bsaxs doctor` 与 `bsaxs-doctor` 相同；无 GUI 时不要加 `--require-ui`。无子命令的 `bsaxs` 会打印 JSON 命令清单（`bsaxs describe`）。

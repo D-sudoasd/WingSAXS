@@ -535,5 +535,14 @@ WingSAXS 在不改变任何科学语义与导出契约的前提下，默认自�
 
 ```powershell
 bsaxs-doctor --benchmark
-bsaxs doctor --json --benchmark
+bsaxs doctor --json --benchmark --repeats 5
 ```
+
+- 实机基准参考（AMD Ryzen 9 9950X3D + NVIDIA GeForce RTX 5060 Ti 16 GB `sm_120`，Driver 621.47，`1024×1024` float64，`--repeats 5` 取最短耗时，`cp.bincount` float64 原子归约与 OpenCL/CPU 误差 `<= 3.5e-13`）：
+  - `density2d_sector_binning`：CPU `65.71 ms` → CuPy `5.18 ms`（**12.68×**）/ OpenCL `5.91 ms`（**9.54×**）
+  - `polar_2d_annular_binning`：CPU `53.08 ms` → CuPy `4.07 ms`（**13.04×**）/ OpenCL `7.98 ms`（**7.59×**）
+  - `multi_sector_72x120_binning`：CPU `889.12 ms` → CuPy `17.33 ms`（**51.32×**）/ OpenCL `16.91 ms`（**57.18×**）
+  - `curvature_ridge_smooth_2d`：CPU `58.09 ms` → CuPy `15.04 ms`（**3.86×**）/ OpenCL `16.66 ms`（**3.57×**）
+  - `ellipse_azimuthal_profile`（含稀疏环采样）：CPU `50.59 ms` → CuPy `5.56 ms`（**9.10×**）/ OpenCL `12.04 ms`（**4.20×**）；独立稀疏环 `half_band_q=2.0` 实测 CuPy `5.10 ms`（**9.44×**）/ OpenCL `9.65 ms`（**4.99×**，`max_abs_diff = 0.0`）
+  - `pyfai_integrate2d`：Cython CPU `13.82 ms` → pyFAI OpenCL `1.34 ms`（**10.30×**，`max_abs_diff = 3.05e-5`）
+  - 端到端 4 帧 `1024×1024` 批处理（`annular_peak` + `--include-physics`，`--workers auto` = 4 进程）：`cpu_1w` `80.54 s` → `cpu_auto` `25.81 s`（**3.12×**）/ `cupy_auto` `25.80 s`（**3.12×**）/ `opencl_auto` `25.72 s`（**3.13×**），端到端瓶颈主要在多进程几何初始化与 CPU 非线性椭圆优化。

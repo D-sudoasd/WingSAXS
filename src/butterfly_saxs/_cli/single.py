@@ -96,6 +96,9 @@ def handle_doctor(args: argparse.Namespace) -> int:
     bench_shape = getattr(args, "benchmark_shape", None)
     if bench_shape is not None:
         argv.extend(["--benchmark-shape", f"{bench_shape[0]}x{bench_shape[1]}"])
+    bench_repeats = getattr(args, "benchmark_repeats", None)
+    if bench_repeats is not None:
+        argv.extend(["--benchmark-repeats", str(bench_repeats)])
     if getattr(args, "compute", None) is not None:
         argv.extend(["--compute", str(args.compute)])
     if getattr(args, "gpu_device", None) is not None:

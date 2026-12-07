@@ -378,6 +378,7 @@ def agent_manifest(command: str | None = None) -> dict[str, Any]:
                 "stdout": "doctor JSON when --json, otherwise text",
                 "options": {
                     "benchmark": "Measure live GPU vs CPU 2D SAXS speedup and float64 parity.",
+                    "benchmark_repeats": "Number of timed repetitions per benchmark kernel (default 3).",
                     "compute": ["auto", "gpu", "opencl", "cuda", "cpu"],
                     "gpu_device": "auto|<platform>:<device>|<cuda_idx>|<name_substr>",
                 },

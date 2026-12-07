@@ -782,3 +782,33 @@ def test_cli_batch_parity_flags_and_describe_contract(monkeypatch, tmp_path, cap
     parsed = parser.parse_args(["batch", str(src)])
     assert parsed.include_physics is None
     assert "include_physics" not in cli_module._analysis_overrides(parsed)
+
+
+def test_cli_doctor_forwards_benchmark_repeats_and_validates_minimum(
+    monkeypatch, capsys
+) -> None:
+    import butterfly_saxs.doctor as doctor_module
+
+    seen: list[list[str] | None] = []
+
+    def fake_doctor_main(argv=None):
+        seen.append(list(argv) if argv is not None else None)
+        print(json.dumps({"ready": True, "benchmark": {"repeats": 5}}))
+        return 0
+
+    monkeypatch.setattr(doctor_module, "main", fake_doctor_main)
+
+    assert "benchmark_repeats" in agent_manifest("doctor")["commands"][0]["options"]
+
+    assert main(["doctor", "--json", "--benchmark", "--repeats", "5"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["benchmark"]["repeats"] == 5
+    assert seen[-1] == ["--json", "--benchmark", "--benchmark-repeats", "5"]
+
+    assert main(["doctor", "--json", "--benchmark", "--benchmark-repeats", "4"]) == 0
+    capsys.readouterr()
+    assert seen[-1] == ["--json", "--benchmark", "--benchmark-repeats", "4"]
+
+    assert main(["doctor", "--repeats", "0"]) == 2
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["error"]["code"] == "usage_error"

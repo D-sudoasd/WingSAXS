@@ -297,6 +297,50 @@ _THREAD_POLICY = threading.local()
 _THREAD_TRACKERS = threading.local()
 _GPU_BACKENDS = frozenset({"opencl", "cupy", "torch_cuda"})
 _NON_FALLBACK_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
+_OOM_ERROR_RE = re.compile(
+    r"(?:out[\s_-]*of[\s_-]*memory"
+    r"|outofmemory"
+    r"|cuda_error_out_of_memory"
+    r"|cudaerrormemoryallocation"
+    r"|cl_mem_object_allocation_failure"
+    r"|cl_out_of_host_memory"
+    r"|cl_out_of_resources"
+    r"|(?<![\w-])oom(?![\w-]))",
+    re.IGNORECASE,
+)
+_NON_OOM_TOKEN_RE = re.compile(r"\bnon[-\s_]*oom\b", re.IGNORECASE)
+
+
+def _is_explicit_gpu_request(policy: ComputePolicy) -> bool:
+    """Return True when caller explicitly pinned a CUDA/OpenCL backend or GPU device."""
+
+    if policy.requested_backend == "cpu":
+        return False
+    dev = str(policy.device_spec or "auto").strip().lower()
+    return policy.requested_backend in {"cuda", "opencl"} or dev != "auto"
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    """Return True if *exc* (or its cause/context chain) indicates memory/resource exhaustion."""
+
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, MemoryError):
+            return True
+        cls_name = _NON_OOM_TOKEN_RE.sub(" ", type(cur).__name__)
+        msg = _NON_OOM_TOKEN_RE.sub(" ", str(cur))
+        if _OOM_ERROR_RE.search(cls_name) or _OOM_ERROR_RE.search(msg):
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
+def _should_propagate_gpu_error(policy: ComputePolicy, exc: BaseException) -> bool:
+    """Return True when a non-OOM GPU runtime error must surface rather than degrade to CPU."""
+
+    return _is_explicit_gpu_request(policy) and not _is_oom_error(exc)
 _DEFAULT_RAM_MB_PER_WORKER = 512
 _DEFAULT_VRAM_MB_PER_WORKER = 512
 _PYFAI_AI_LOCKS_GUARD = threading.RLock()
@@ -783,8 +827,8 @@ def select_gpu_device(
     - ``"auto"`` (or empty/``None``): highest-ranked non-integrated GPU
       (never selects 1-CU ``gfx1036`` unless ``allow_integrated_auto=True``).
     - ``"<platform>:<device>"``: exact OpenCL platform & device index match.
-    - ``"<idx>"``: CUDA/OpenCL numeric index (matches ``device_index`` first,
-      then positional index in ranked list).
+    - ``"<idx>"``: CUDA/OpenCL numeric ``device_index`` (or numeric model substring
+      such as ``"5060"`` when ``idx >= 100``).
     - ``"<name_substr>"``: case-insensitive substring match against device name,
       vendor, or platform name (highest-ranked match wins).
     """
@@ -812,6 +856,26 @@ def select_gpu_device(
                 return dev
         return None
 
+    if ":" in spec:
+        plat_part, dev_part = spec.rsplit(":", 1)
+        plat_tok = plat_part.strip().lower()
+        dev_tok = dev_part.strip()
+        if ":" in plat_tok or not plat_tok or not dev_tok or not _INT_RE.match(dev_tok):
+            return None
+        target_dev = int(dev_tok)
+        matches = [
+            d
+            for d in ranked
+            if d.device_index == target_dev
+            and (
+                plat_tok in d.platform_name.lower()
+                or plat_tok in d.name.lower()
+                or plat_tok in d.vendor.lower()
+                or (plat_tok == "nvidia cuda" and d.is_nvidia and "cuda" in d.platform_name.lower())
+            )
+        ]
+        return matches[0] if matches else None
+
     if _INT_RE.match(spec):
         idx = int(spec)
         # Prefer exact device_index match among discrete GPUs first, then all.
@@ -821,8 +885,10 @@ def select_gpu_device(
         all_matches = [d for d in ranked if d.device_index == idx]
         if all_matches:
             return all_matches[0]
-        if 0 <= idx < len(ranked):
-            return ranked[idx]
+        # Small integers denote explicit device indices and must not fall back
+        # positionally to an unrelated iGPU or substring-match digits like "gfx1036".
+        if idx < 100:
+            return None
         # Fall through to substring match so numeric model tokens like "5060" or "1070" work!
 
     # Substring match across name / platform / vendor; pick highest-ranked hit.
@@ -2766,7 +2832,9 @@ def gpu_bin_sector_profile(
                 }
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             runtime_fallback = "cupy_runtime_error"
 
     if policy.effective_backend == "torch_cuda" and policy.selected_device is not None:
@@ -2853,7 +2921,9 @@ def gpu_bin_sector_profile(
             }
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             runtime_fallback = "torch_cuda_runtime_error"
 
     if policy.effective_backend == "opencl" and policy.selected_device is not None:
@@ -2970,7 +3040,9 @@ def gpu_bin_sector_profile(
             }
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             runtime_fallback = "opencl_runtime_error"
 
     out = _cpu_bin_sector_profile(
@@ -3262,7 +3334,9 @@ def gpu_bin_azimuthal_profile(
             runtime_fallback = "opencl_local_mem_exceeded"
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             runtime_fallback = "opencl_runtime_error"
 
     if policy.effective_backend in {"cupy", "torch_cuda"} and policy.selected_device is not None:
@@ -3381,7 +3455,9 @@ def gpu_bin_azimuthal_profile(
             }
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             runtime_fallback = f"{policy.effective_backend}_runtime_error"
 
     out = _cpu_bin_azimuthal_profile(
@@ -3576,7 +3652,9 @@ def gpu_polar_bin_2d(
             }
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             runtime_fallback = "cupy_runtime_error"
 
     if policy.effective_backend == "torch_cuda" and policy.selected_device is not None:
@@ -3619,7 +3697,9 @@ def gpu_polar_bin_2d(
             }
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             runtime_fallback = "torch_cuda_runtime_error"
 
     if policy.effective_backend == "opencl" and policy.selected_device is not None:
@@ -3690,7 +3770,9 @@ def gpu_polar_bin_2d(
             }
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             runtime_fallback = "opencl_runtime_error"
 
     out = _cpu_polar_bin_2d(
@@ -3838,7 +3920,7 @@ def gpu_bin_multi_sector_profiles(
                 d_fv = cp.asarray(fv)
                 d_edges = cp.asarray(edges)
                 bin_vals = cp.clip(cp.searchsorted(d_edges, d_qv, side="right") - 1, 0, n_q - 1).astype(cp.int64)
-                # Chunk sectors dynamically to stay well inside 65% of discrete 16 GB VRAM
+                # Chunk sectors dynamically to stay well inside 65% of available discrete VRAM
                 sec_chunk = compute_vram_batch_size(
                     qv.size,
                     bytes_per_element=24,
@@ -3903,8 +3985,7 @@ def gpu_bin_multi_sector_profiles(
                                 raw_sums[s_idx:s_end] = sum_arr.reshape(sc, n_q)
                         s_idx = s_end
                     except Exception as exc:
-                        ename = type(exc).__name__.lower()
-                        if ("memory" in ename or "outofmemory" in ename) and sec_chunk > 1:
+                        if _is_oom_error(exc) and sec_chunk > 1:
                             sec_chunk = max(1, sec_chunk // 2)
                             continue
                         raise
@@ -3925,7 +4006,9 @@ def gpu_bin_multi_sector_profiles(
             }
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             runtime_fallback = "cupy_runtime_error"
 
     if policy.effective_backend == "torch_cuda" and policy.selected_device is not None:
@@ -3971,14 +4054,20 @@ def gpu_bin_multi_sector_profiles(
             }
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             runtime_fallback = "torch_cuda_runtime_error"
 
     ocl_target_dev = (
         policy.selected_device
         if policy.effective_backend == "opencl"
         else (
-            detect_compute_capabilities().selected_opencl_device
+            select_gpu_device(
+                detect_compute_capabilities().opencl_devices,
+                policy.device_spec,
+                allow_integrated_auto=False,
+            )
             if policy.requested_backend in {"auto", "gpu"} and runtime_fallback is not None
             else None
         )
@@ -4072,7 +4161,9 @@ def gpu_bin_multi_sector_profiles(
             }
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             runtime_fallback = "opencl_runtime_error"
 
     out = _cpu_bin_multi_sector_profiles(qv, av, iv, fv, edges, centres, half_width_tol)
@@ -4243,7 +4334,9 @@ def gpu_azimuthal_harmonics(
                 return _package(int(out_c[0]), out_m, "opencl", device_name=policy.selected_device.name)
             except _NON_FALLBACK_ERRORS:
                 raise
-            except Exception:
+            except Exception as exc:
+                if _should_propagate_gpu_error(policy, exc):
+                    raise
                 runtime_fallback = "opencl_runtime_error"
         elif policy.effective_backend == "cupy" and policy.selected_device is not None:
             try:
@@ -4276,7 +4369,9 @@ def gpu_azimuthal_harmonics(
                 return _package(cnt, moments, "cupy", device_name=policy.selected_device.name)
             except _NON_FALLBACK_ERRORS:
                 raise
-            except Exception:
+            except Exception as exc:
+                if _should_propagate_gpu_error(policy, exc):
+                    raise
                 runtime_fallback = "cupy_runtime_error"
         elif policy.effective_backend == "torch_cuda" and policy.selected_device is not None:
             try:
@@ -4309,7 +4404,9 @@ def gpu_azimuthal_harmonics(
                 return _package(cnt, moments, "torch_cuda", device_name=policy.selected_device.name)
             except _NON_FALLBACK_ERRORS:
                 raise
-            except Exception:
+            except Exception as exc:
+                if _should_propagate_gpu_error(policy, exc):
+                    raise
                 runtime_fallback = "torch_cuda_runtime_error"
 
     cpu_reason = runtime_fallback if use_gpu else dispatch_reason
@@ -4421,15 +4518,22 @@ def gpu_masked_gaussian_smooth_2d(
                 }
             except _NON_FALLBACK_ERRORS:
                 raise
-            except Exception:
+            except Exception as exc:
+                if _should_propagate_gpu_error(policy, exc):
+                    raise
                 runtime_fallback = "cupy_runtime_error"
 
         ocl_dev = (
             policy.selected_device
             if policy.effective_backend == "opencl"
             else (
-                detect_compute_capabilities().selected_opencl_device
+                select_gpu_device(
+                    detect_compute_capabilities().opencl_devices,
+                    policy.device_spec,
+                    allow_integrated_auto=False,
+                )
                 if policy.requested_backend in {"auto", "gpu"}
+                and (runtime_fallback is not None or policy.effective_backend == "torch_cuda")
                 else None
             )
         )
@@ -4498,7 +4602,9 @@ def gpu_masked_gaussian_smooth_2d(
                 }
             except _NON_FALLBACK_ERRORS:
                 raise
-            except Exception:
+            except Exception as exc:
+                if _should_propagate_gpu_error(policy, exc):
+                    raise
                 runtime_fallback = "opencl_runtime_error"
 
     sup_cpu = gaussian_filter(weights, sigma=sig, mode="nearest")
@@ -4680,15 +4786,22 @@ def gpu_sample_ellipse_azimuthal_profile(
                 }
             except _NON_FALLBACK_ERRORS:
                 raise
-            except Exception:
+            except Exception as exc:
+                if _should_propagate_gpu_error(policy, exc):
+                    raise
                 runtime_fallback = "cupy_runtime_error"
 
         ocl_dev = (
             policy.selected_device
             if policy.effective_backend == "opencl"
             else (
-                detect_compute_capabilities().selected_opencl_device
+                select_gpu_device(
+                    detect_compute_capabilities().opencl_devices,
+                    policy.device_spec,
+                    allow_integrated_auto=False,
+                )
                 if policy.requested_backend in {"auto", "gpu"}
+                and (runtime_fallback is not None or policy.effective_backend == "torch_cuda")
                 else None
             )
         )
@@ -4762,7 +4875,9 @@ def gpu_sample_ellipse_azimuthal_profile(
                 }
             except _NON_FALLBACK_ERRORS:
                 raise
-            except Exception:
+            except Exception as exc:
+                if _should_propagate_gpu_error(policy, exc):
+                    raise
                 runtime_fallback = "opencl_runtime_error"
 
     out = _cpu_sample_ellipse_azimuthal_profile(
@@ -4808,17 +4923,18 @@ def resolve_pyfai_method(
 
     del dim
     policy = resolve_compute_policy(backend=backend, device=device)
-    caps = detect_compute_capabilities()
-    if policy.requested_backend != "cpu" and caps.pyopencl_available and caps.opencl_devices:
-        chosen = select_gpu_device(caps.opencl_devices, policy.device_spec, allow_integrated_auto=False)
-        if chosen is not None and caps.pyfai_opencl_available:
-            target = (int(chosen.platform_index), int(chosen.device_index))
-            return (str(split), str(algo), "opencl", target), {
-                "impl": "opencl",
-                "target": list(target),
-                "device_name": chosen.name,
-                "platform_name": chosen.platform_name,
-            }
+    if policy.requested_backend != "cpu":
+        caps = detect_compute_capabilities()
+        if caps.pyopencl_available and caps.opencl_devices:
+            chosen = select_gpu_device(caps.opencl_devices, policy.device_spec, allow_integrated_auto=False)
+            if chosen is not None and caps.pyfai_opencl_available:
+                target = (int(chosen.platform_index), int(chosen.device_index))
+                return (str(split), str(algo), "opencl", target), {
+                    "impl": "opencl",
+                    "target": list(target),
+                    "device_name": chosen.name,
+                    "platform_name": chosen.platform_name,
+                }
     return (str(split), str(algo), "cython"), {
         "impl": "cython",
         "target": None,
@@ -4844,7 +4960,8 @@ def pyfai_integrate1d(
     n_pixels = int(getattr(data, "size", 0) or 0)
     if hasattr(data, "size") and n_pixels == 0:
         raise ValueError("data must be non-empty for pyFAI 1D integration")
-    req_backend = _current_requested_backend(backend)
+    policy = resolve_compute_policy(backend=backend, device=device)
+    req_backend = policy.requested_backend
     method, info = resolve_pyfai_method(dim=1, split=split, algo=algo, backend=backend, device=device)
     ai_lock = _get_pyfai_integrator_lock(ai)
     fallback_reason: str | None = None
@@ -4863,7 +4980,9 @@ def pyfai_integrate1d(
             return res
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             fallback_reason = "pyfai_opencl_runtime_error"
     else:
         fallback_reason = "cpu_requested" if req_backend == "cpu" else "pyfai_opencl_unavailable"
@@ -4899,7 +5018,8 @@ def pyfai_integrate2d(
     n_pixels = int(getattr(data, "size", 0) or 0)
     if hasattr(data, "size") and n_pixels == 0:
         raise ValueError("data must be non-empty for pyFAI 2D integration")
-    req_backend = _current_requested_backend(backend)
+    policy = resolve_compute_policy(backend=backend, device=device)
+    req_backend = policy.requested_backend
     method, info = resolve_pyfai_method(dim=2, split=split, algo=algo, backend=backend, device=device)
     ai_lock = _get_pyfai_integrator_lock(ai)
     fallback_reason: str | None = None
@@ -4918,7 +5038,9 @@ def pyfai_integrate2d(
             return res
         except _NON_FALLBACK_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _should_propagate_gpu_error(policy, exc):
+                raise
             fallback_reason = "pyfai_opencl_runtime_error"
     else:
         fallback_reason = "cpu_requested" if req_backend == "cpu" else "pyfai_opencl_unavailable"
@@ -4952,7 +5074,7 @@ def pyfai_integrate2d_batch(
     """VRAM-batched multi-frame ``pyFAI`` 2D ``(q, chi)`` OpenCL polar integration.
 
     Reuses the compiled discrete NVIDIA OpenCL CSR lookup table across frames in
-    VRAM-sized chunks (65% of 16 GB VRAM) with automatic OOM halving and clean
+    VRAM-sized chunks (~65% of available discrete VRAM) with automatic OOM halving and clean
     Cython CPU fallback per frame.
     """
 

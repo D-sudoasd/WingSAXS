@@ -520,6 +520,7 @@ def collect_diagnostics(
     include_compute: bool | None = None,
     benchmark: bool = False,
     benchmark_shape: tuple[int, int] = (1024, 1024),
+    benchmark_repeats: int = 3,
     compute_backend: str | None = None,
     gpu_device: str | None = None,
 ) -> dict[str, Any]:
@@ -632,6 +633,7 @@ def collect_diagnostics(
 
         benchmark_summary = run_compute_benchmark(
             shape=benchmark_shape,
+            repeats=max(1, int(benchmark_repeats)),
             backend=compute_backend,
             device=gpu_device,
         )
@@ -735,6 +737,16 @@ def _parse_benchmark_shape(value: str) -> tuple[int, int]:
     return (h, w)
 
 
+def _parse_benchmark_repeats(value: str) -> int:
+    try:
+        rep = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("benchmark repeats must be a positive integer") from exc
+    if rep < 1:
+        raise argparse.ArgumentTypeError("benchmark repeats must be >= 1")
+    return rep
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bsaxs-doctor",
@@ -771,6 +783,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Synthetic detector shape for --benchmark (default 1024x1024).",
     )
     parser.add_argument(
+        "--benchmark-repeats",
+        "--repeats",
+        dest="benchmark_repeats",
+        type=_parse_benchmark_repeats,
+        default=3,
+        metavar="N",
+        help="Number of timed repetitions per benchmark kernel (default 3).",
+    )
+    parser.add_argument(
         "--compute",
         choices=("auto", "gpu", "opencl", "cuda", "cpu"),
         default=None,
@@ -791,6 +812,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if options.benchmark:
         collect_kwargs["benchmark"] = True
         collect_kwargs["benchmark_shape"] = options.benchmark_shape
+        collect_kwargs["benchmark_repeats"] = options.benchmark_repeats
     if options.compute is not None:
         collect_kwargs["compute_backend"] = options.compute
     if options.gpu_device is not None:

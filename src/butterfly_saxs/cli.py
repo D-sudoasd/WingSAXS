@@ -49,6 +49,7 @@ run_campaign = None
 
 _REPORT_BIN_COUNT = _integer_at_least(2, "report bin 数")
 _REPORT_DPI = _integer_at_least(1, "report dpi")
+_BENCHMARK_REPEATS = _integer_at_least(1, "benchmark repeats")
 
 
 def _build_analysis_report(
@@ -131,6 +132,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="HxW",
         help="Synthetic detector shape for --benchmark (default 1024x1024).",
+    )
+    doctor_parser.add_argument(
+        "--benchmark-repeats",
+        "--repeats",
+        dest="benchmark_repeats",
+        type=_BENCHMARK_REPEATS,
+        default=3,
+        metavar="N",
+        help="Number of timed repetitions per benchmark kernel (default 3).",
     )
     _add_compute_options(doctor_parser)
 
@@ -908,3 +918,7 @@ __all__ = [
     "build_parser",
     "main",
 ]
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised through console script
+    raise SystemExit(main())

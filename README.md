@@ -105,7 +105,7 @@ python -m venv .venv-project
 .venv-project/bin/bsaxs-doctor --require-ui
 ```
 
-Core-only: `python -m pip install -e .` then `bsaxs-doctor` without `--require-ui`. Optional GPU acceleration: `python -m pip install -e ".[gpu]"` then `bsaxs-doctor --benchmark`.
+Core-only: `python -m pip install -e .` then `bsaxs-doctor` without `--require-ui`. Optional GPU acceleration: `python -m pip install -e ".[gpu]"` (PyOpenCL); for native CUDA (`cupy`) alongside OpenCL on NVIDIA CUDA 13.x / Blackwell `sm_120` in `.venv-project`, also install `.\.venv-project\Scripts\python.exe -m pip install "cupy-cuda13x[ctk]>=14.0"`, then run `bsaxs-doctor --benchmark`.
 
 For Chinese figure text on Debian/Ubuntu, install a CJK font: `sudo apt-get install fonts-noto-cjk`. The renderer selects an installed CJK font; CI installs Noto CJK so missing-glyph checks run on Linux as well as Windows.
 
@@ -227,6 +227,8 @@ py -3.13 -m venv .venv-project
 .\启动_WingSAXS.cmd --check
 .\启动_WingSAXS.cmd
 ```
+
+如需在 `.venv-project` 中同时启用原生 CUDA（CuPy，RTX 5060 Ti `sm_120` / CUDA 13.x 实测通过）与 OpenCL，可额外安装：`.\.venv-project\Scripts\python.exe -m pip install "cupy-cuda13x[ctk]>=14.0"`，再用 `.\.venv-project\Scripts\bsaxs-doctor.exe --require-ui --benchmark` 核验。
 
 蝴蝶页建议顺序：**识别 → 评估**（曲率模式下识别步骤显示为“识别弧”）。详见[首次启动](docs/first_run_zh.md)。
 
