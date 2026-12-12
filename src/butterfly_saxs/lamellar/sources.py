@@ -277,10 +277,19 @@ def _batch_npz_sources(
     return result
 
 
+def _batch_manifests(directory: Path) -> list[Path]:
+    # The suffix is case insensitive on all platforms. Preserve the run
+    # prefix verbatim to avoid combining distinct runs on Linux.
+    return sorted(
+        entry for entry in directory.iterdir()
+        if _batch_prefix(entry) is not None and entry.is_file()
+    )
+
+
 def _resolve_native_pair(path: Path) -> tuple[Path | None, Path | None]:
     if path.is_dir():
         native_batches: list[tuple[Path, Path]] = []
-        for manifest in sorted(path.glob("*manifest.json")):
+        for manifest in _batch_manifests(path):
             prefix = _batch_prefix(manifest)
             if prefix is None:
                 continue
@@ -320,13 +329,17 @@ def _resolve_native_pair(path: Path) -> tuple[Path | None, Path | None]:
         return path, npz if npz.is_file() else None
     if path.suffix.lower() == ".npz":
         results_suffix = "results.npz"
-        manifest = (
-            path.with_name(path.name[: -len(results_suffix)] + "manifest.json")
-            if path.name.casefold().endswith(results_suffix)
-            else None
-        )
-        same_stem_json = path.with_suffix(".json")
-        json_path = manifest if manifest is not None and manifest.is_file() else same_stem_json
+        if path.name.casefold().endswith(results_suffix) and path.parent.is_dir():
+            prefix = path.name[: -len(results_suffix)]
+            matches = [
+                candidate for candidate in _batch_manifests(path.parent)
+                if os.path.normcase(_batch_prefix(candidate) or "") == os.path.normcase(prefix)
+            ]
+            if len(matches) > 1:
+                raise ValueError(f"Multiple manifests match {path}. Open one manifest JSON explicitly.")
+            if matches:
+                return matches[0], path
+        json_path = path.with_suffix(".json")
         return json_path if json_path.is_file() else None, path
     return None, None
 

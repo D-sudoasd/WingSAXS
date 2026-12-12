@@ -96,9 +96,17 @@ jobs:
 
       - name: Install Linux Qt runtime and CJK fonts
         if: runner.os == 'Linux'
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libegl1 fonts-noto-cjk
+          # Both dependencies come from Ubuntu. An unrelated preinstalled
+          # vendor repository can reject an update on a hosted runner.
+          apt_options=(-o Acquire::Retries=3)
+          if [[ -s /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            apt_options+=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+                          -o Dir::Etc::sourceparts=-)
+          fi
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install --no-install-recommends -y libegl1 fonts-noto-cjk
 
       - name: Install dependencies
         run: |

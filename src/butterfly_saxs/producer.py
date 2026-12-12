@@ -13,10 +13,16 @@ import platform
 # batch/builder is source-pinned; other sources, dependencies and analyzers
 # must match exactly. Unknown later edits continue to fail closed.
 _COMPACT_CHECKPOINT_BATCH_SHA256 = frozenset({
-    "59d48e4eea99156778e16144d066a104779a49ef4c14acc2afeca48fc6a21496",
-    "0ef6777655fbf447187434c6ddbd16271e5bafe97a04bfa067c35d64d9466c3c",
+    "8c250c808b433d29f337060e23b2b7ae387223810c231bb8752109f8ba0b7dbc",
+    "b9cebc04cdc0021de1fb202787e1be79e09318faa68b940d80c4f565cb2e4e05",
 })
 _PREVIOUS_COMPACT_CHECKPOINT_SOURCES = frozenset({
+    # Before and after switching the process pool to spawn, LF and CRLF.
+    # All other calculation hashes and dependency versions must still match.
+    ("59d48e4eea99156778e16144d066a104779a49ef4c14acc2afeca48fc6a21496", "9d6f4dda5c891fd93b9969a3a141fc335c3ca627cbff73d31943ae0c95181383"),
+    ("0ef6777655fbf447187434c6ddbd16271e5bafe97a04bfa067c35d64d9466c3c", "15e147e6000df2168127508b83a996411ef1f44e4e443054b7db81ccd8928ceb"),
+    ("8c250c808b433d29f337060e23b2b7ae387223810c231bb8752109f8ba0b7dbc", "9d6f4dda5c891fd93b9969a3a141fc335c3ca627cbff73d31943ae0c95181383"),
+    ("b9cebc04cdc0021de1fb202787e1be79e09318faa68b940d80c4f565cb2e4e05", "15e147e6000df2168127508b83a996411ef1f44e4e443054b7db81ccd8928ceb"),
     ('88db55573794b6f98ea0eedea998cbe12aafba0c4cdc7ab9be90931fe22af9e9', 'fa7bc9250dd8af849a0a45980e3537e651c1f4f68a66c50cd619a688701df145'),
     ('56e387c44681532539585d4051b7f8e61b4819276561dff5fa8009642ab21d77', '0ff804228c2cb7e06f00f759fd2b892aae5e1138b6dd03fd5fb13b8600859d35'),
     ('d7597a2daa437577c3bab935825405cde87d53642f782231031541cfe7341428', '869afa78dfa39e57f9a11b7612a6183a89fd42e154e028654884214890652cf1'),
@@ -39,7 +45,7 @@ _PRETTY_CHECKPOINT_SOURCES = frozenset({
     ("9d2451115cdd219bf26118b62f930a9ba350dc6237ee408d6fd81fa0c7a3c0fa", "e87ce353aaf1b07ef85c13243a9e1ffc7fd60f0034d03582a160c787fa891544"),
     ("bb12be937d5b105fd81714923ae9413f3388ab45d97c1b7578461b489cb7c9e3", "ff5cc51d19ca4438b0073b83e0741cc43791ded7656556b70259e515fc713049"),
 })
-_CHECKPOINT_COMPATIBILITY_SOURCE_SHA256 = "518119dc9eccf2edfbde7ce2be3b509897f683b50b1412feda26255c19b8686d"
+_CHECKPOINT_COMPATIBILITY_SOURCE_SHA256 = "76d2136427cf2953b599d5370304fb6be794176efaf4e4ccf55881888051ce30"
 
 # Subpackages that never participate in detector/reciprocal-space calculation.
 _NON_CALCULATION_PACKAGES = frozenset({

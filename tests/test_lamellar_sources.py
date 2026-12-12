@@ -182,3 +182,26 @@ def test_multiple_valid_native_batches_require_explicit_manifest(tmp_path: Path)
         load_lamellar_sources(tmp_path)
 
     assert len(load_lamellar_sources(tmp_path / "second_manifest.json")) == 2
+
+
+def test_mixed_case_manifest_is_found_from_directory_and_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _export(tmp_path, streaming=True, prefix="sample_")
+    old = tmp_path / "sample_manifest.json"
+    mixed = tmp_path / "sample_Manifest.JSON"
+    old.rename(tmp_path / "between.json").rename(mixed)
+    # Exercise a case-sensitive lookup even on a case-insensitive checkout.
+    is_file = Path.is_file
+
+    def exact_file(path: Path) -> bool:
+        if path.parent == tmp_path and path.name == old.name:
+            return False
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", exact_file)
+    for target in (tmp_path, mixed, tmp_path / "sample_results.npz"):
+        sources = load_lamellar_sources(target)
+        assert [source["frame_index"] for source in sources] == [0, 1]
+        assert sources[0]["frame_id"] == "first"
+        assert sources[1]["status"] == "failed"
