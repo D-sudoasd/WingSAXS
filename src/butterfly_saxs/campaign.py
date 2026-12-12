@@ -1319,27 +1319,9 @@ def _run_campaign_locked(
         pool_workers = min(effective_workers, len(sample_jobs))
 
         if use_processes:
-            from .compute import (
-                detect_compute_capabilities,
-                resolve_compute_policy,
-                worker_process_initializer,
-            )
+            from .compute import worker_process_options
 
-            camp_policy = resolve_compute_policy()
-            camp_caps = (
-                detect_compute_capabilities()
-                if camp_policy.requested_backend != "cpu"
-                else None
-            )
-            with ProcessPoolExecutor(
-                max_workers=pool_workers,
-                initializer=worker_process_initializer,
-                initargs=(
-                    camp_policy.requested_backend,
-                    camp_policy.device_spec,
-                    camp_caps,
-                ),
-            ) as executor:
+            with ProcessPoolExecutor(max_workers=pool_workers, **worker_process_options()) as executor:
                 future_map = {
                     executor.submit(_run_sample_worker, sample, os.fspath(sample_dir), force): (
                         idx,

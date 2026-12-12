@@ -2402,11 +2402,10 @@ def run_batch(
     from .compute import (
         ComputeExecutionTracker,
         _current_requested_backend,
-        detect_compute_capabilities,
         resolve_compute_policy,
         resolve_workers,
         track_compute_execution,
-        worker_process_initializer,
+        worker_process_options,
     )
 
     requested_compute = _current_requested_backend()
@@ -2987,18 +2986,7 @@ def run_batch(
 
             executor_kwargs: dict[str, Any] = {"max_workers": pool_workers}
             if use_process_pool:
-                pool_policy = resolve_compute_policy()
-                cached_caps = (
-                    detect_compute_capabilities()
-                    if pool_policy.requested_backend != "cpu"
-                    else None
-                )
-                executor_kwargs["initializer"] = worker_process_initializer
-                executor_kwargs["initargs"] = (
-                    pool_policy.requested_backend,
-                    pool_policy.device_spec,
-                    cached_caps,
-                )
+                executor_kwargs.update(worker_process_options())
 
             with executor_cls(**executor_kwargs) as executor:
                 in_flight: dict[Any, int] = {}

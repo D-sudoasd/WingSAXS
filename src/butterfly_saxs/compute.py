@@ -1122,12 +1122,27 @@ def apply_worker_blas_guard() -> dict[str, str]:
     return applied
 
 
+def worker_process_options() -> dict[str, Any]:
+    """Use fresh interpreters without changing the embedding application's start method."""
+    import multiprocessing
+
+    # The parent may already have Qt, OpenMP or GPU driver threads. Forking
+    # here could leave their locks owned by threads missing from the child.
+    policy = resolve_compute_policy()
+    caps = detect_compute_capabilities() if policy.requested_backend != "cpu" else None
+    return {
+        "mp_context": multiprocessing.get_context("spawn"),
+        "initializer": worker_process_initializer,
+        "initargs": (policy.requested_backend, policy.device_spec, caps),
+    }
+
+
 def worker_process_initializer(
     compute_backend: str | None = None,
     gpu_device: str | None = None,
     cached_capabilities: ComputeCapabilities | None = None,
 ) -> None:
-    """Top-level Windows spawn-safe initializer for ``ProcessPoolExecutor`` pools."""
+    """Initialize BLAS limits and the compute policy in a spawned worker."""
 
     global _CACHED_CAPABILITIES
     apply_worker_blas_guard()

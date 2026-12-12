@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,7 @@ def _top_level_picklable_analyzer(
             "mean": float(np.mean(arr)),
             "sum": float(np.sum(arr)),
             "worker_pid": int(os.getpid()),
+            "start_method": multiprocessing.get_start_method(),
             "beamstop_radius_px": bs_val,
         },
         "metadata": {"frame_id": frame.id, "path": str(frame.path)},
@@ -165,8 +167,18 @@ def test_deduplicate_h5_matches_pixel_content_even_when_file_metadata_differs(
 
 
 def test_run_batch_parallel_process_pool_windows_spawn_dedup_isolation_and_resume(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import concurrent.futures
+
+    executor = concurrent.futures.ProcessPoolExecutor
+    contexts = []
+
+    def capture_worker_context(**kwargs):
+        contexts.append(kwargs.get("mp_context"))
+        return executor(**kwargs)
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", capture_worker_context)
     arr0 = np.full((8, 8), 10.0, dtype=np.float32)
     arr1 = np.full((8, 8), 20.0, dtype=np.float32)
     arr3 = np.full((8, 8), 30.0, dtype=np.float32)
@@ -211,6 +223,8 @@ def test_run_batch_parallel_process_pool_windows_spawn_dedup_isolation_and_resum
     assert run[0].parameters["beamstop_radius_px"] == pytest.approx(32.5)
     # ProcessPoolExecutor actually ran in worker child processes (PID differs from parent).
     assert run[0].parameters["worker_pid"] != os.getpid()
+    assert len(contexts) == 1 and contexts[0] is not None
+    assert contexts[0].get_start_method() == run[0].parameters["start_method"] == "spawn"
 
     saved = read_checkpoint(checkpoint)
     assert saved["processed_count"] == 5

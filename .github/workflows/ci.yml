@@ -120,7 +120,7 @@ jobs:
       - name: Test
         env:
           MPLCONFIGDIR: ${{ runner.temp }}/matplotlib
-        run: python -m pytest -q --basetemp "${{ runner.temp }}/pytest" -p no:cacheprovider
+        run: python -m pytest -v -o faulthandler_timeout=150 --durations=10 --basetemp "${{ runner.temp }}/pytest" -p no:cacheprovider
 
       - name: CLI and environment smoke
         run: |
