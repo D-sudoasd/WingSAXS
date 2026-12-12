@@ -53,14 +53,12 @@ def measure_angular_spectrum(
     centres = 0.5 * (edges[:-1] + edges[1:])
 
     from .compute import (
-        _decide_gpu_dispatch,
+        _kernel_dispatch,
         gpu_polar_bin_2d,
         record_compute_execution,
-        resolve_compute_policy,
     )
 
-    policy = resolve_compute_policy()
-    use_gpu, dispatch_reason = _decide_gpu_dispatch(values.size, policy)
+    policy, use_gpu, dispatch_reason = _kernel_dispatch(values.size)
     if use_gpu:
         geom_fp: str | None = None
         if isinstance(qmap, Mapping):

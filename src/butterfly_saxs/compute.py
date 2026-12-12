@@ -1660,8 +1660,14 @@ def resolve_compute_policy(
     min_pixels: int | None = None,
     env: Mapping[str, str] | None = None,
     capabilities: ComputeCapabilities | None = None,
+    work_pixels: int | None = None,
+    force_gpu: bool | None = None,
 ) -> ComputePolicy:
-    """Resolve effective backend, device, workers, and GPU offload threshold."""
+    """Resolve a compute policy, optionally for a known amount of work.
+
+    Standalone hardware reports omit work_pixels. Small automatic kernels
+    can decide on the CPU without importing a GPU runtime or querying a driver.
+    """
 
     source_env = os.environ if env is None else env
     raw_backend = (
@@ -1682,15 +1688,25 @@ def resolve_compute_policy(
     eff_workers = resolve_workers(workers, env=source_env)
     eff_min_pixels = _resolve_min_pixels(min_pixels, source_env)
 
-    if req_backend == "cpu":
+    small_auto = (
+        req_backend == "auto"
+        and dev_spec.lower() == "auto"
+        and work_pixels is not None
+        and force_gpu is not True
+        and work_pixels < eff_min_pixels
+    )
+    if req_backend == "cpu" or force_gpu is False or small_auto:
+        reason = None
+        if req_backend != "cpu":
+            reason = "force_cpu" if force_gpu is False else "below_pixel_threshold"
         return ComputePolicy(
-            requested_backend="cpu",
+            requested_backend=req_backend,
             effective_backend="cpu",
             device_spec=dev_spec,
             selected_device=None,
             workers=eff_workers,
             min_pixels=eff_min_pixels,
-            fallback_reason=None,
+            fallback_reason=reason,
         )
 
     caps = capabilities if capabilities is not None else detect_compute_capabilities()
@@ -2542,34 +2558,37 @@ def _get_opencl_runtime(device_info: GPUDeviceInfo) -> _OpenCLRuntime:
         return rt
 
 
-def _decide_gpu_dispatch(
+def _kernel_dispatch(
     n_pixels: int,
-    policy: ComputePolicy,
     *,
+    backend: str | None = None,
+    device: str | None = None,
+    min_pixels: int | None = None,
     force_gpu: bool | None = None,
-) -> tuple[bool, str | None]:
-    """Return ``(use_gpu, fallback_reason)`` for a kernel invocation."""
+) -> tuple[ComputePolicy, bool, str | None]:
+    """Resolve one in-process kernel without sizing a new worker pool."""
 
+    policy = resolve_compute_policy(
+        backend=backend,
+        device=device,
+        workers=1,
+        min_pixels=min_pixels,
+        work_pixels=n_pixels,
+        force_gpu=force_gpu,
+    )
+    if n_pixels == 0:
+        return policy, False, "empty_input"
     if policy.requested_backend == "cpu":
-        return False, "cpu_requested"
+        return policy, False, "cpu_requested"
     if force_gpu is False:
-        return False, "force_cpu"
+        return policy, False, "force_cpu"
     if not policy.uses_gpu:
-        return False, "no_compatible_gpu"
-    if force_gpu is True:
-        return True, None
-    if int(n_pixels) < int(policy.min_pixels):
-        return False, "below_pixel_threshold"
-    return True, None
-
-
-def _should_use_gpu(
-    n_pixels: int,
-    policy: ComputePolicy,
-    *,
-    force_gpu: bool | None = None,
-) -> bool:
-    return _decide_gpu_dispatch(n_pixels, policy, force_gpu=force_gpu)[0]
+        if policy.fallback_reason == "below_pixel_threshold":
+            return policy, False, policy.fallback_reason
+        return policy, False, "no_compatible_gpu"
+    if force_gpu is not True and n_pixels < policy.min_pixels:
+        return policy, False, "below_pixel_threshold"
+    return policy, True, None
 
 
 # ---------------------------------------------------------------------------
@@ -2713,11 +2732,9 @@ def gpu_bin_sector_profile(
             raise ValueError("q_edges must be strictly increasing")
     q_centers = 0.5 * (edges[:-1] + edges[1:])
 
-    policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    if img.size == 0:
-        use_gpu, dispatch_reason = False, "empty_input"
-    else:
-        use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
+    policy, use_gpu, dispatch_reason = _kernel_dispatch(
+        img.size, backend=backend, device=device, min_pixels=min_pixels, force_gpu=force_gpu,
+    )
     if not use_gpu:
         out = _cpu_bin_sector_profile(
             img,
@@ -3194,11 +3211,9 @@ def gpu_bin_azimuthal_profile(
     )
     q_min = q_lo
     q_max = q_hi
-    policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    if img.size == 0:
-        use_gpu, dispatch_reason = False, "empty_input"
-    else:
-        use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
+    policy, use_gpu, dispatch_reason = _kernel_dispatch(
+        img.size, backend=backend, device=device, min_pixels=min_pixels, force_gpu=force_gpu,
+    )
     if not use_gpu:
         out = _cpu_bin_azimuthal_profile(
             img,
@@ -3590,11 +3605,9 @@ def gpu_polar_bin_2d(
     q_max = q_hi
     total = nq * na
 
-    policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    if val_arr.size == 0:
-        use_gpu, dispatch_reason = False, "empty_input"
-    else:
-        use_gpu, dispatch_reason = _decide_gpu_dispatch(val_arr.size, policy, force_gpu=force_gpu)
+    policy, use_gpu, dispatch_reason = _kernel_dispatch(
+        val_arr.size, backend=backend, device=device, min_pixels=min_pixels, force_gpu=force_gpu,
+    )
     if not use_gpu:
         out = _cpu_polar_bin_2d(
             val_arr, q_arr, ang_arr, valid_arr, q_min=float(q_min), q_max=float(q_max), n_q=nq, n_angle=na
@@ -3890,10 +3903,11 @@ def gpu_bin_multi_sector_profiles(
             "fallback_reason": "empty_input",
         }
 
-    policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
     # Effective work scales with n_window * n_sectors; allow offload once total ops >= min_pixels.
     effective_work = int(qv.size) * max(1, n_s // 4)
-    use_gpu, dispatch_reason = _decide_gpu_dispatch(effective_work, policy, force_gpu=force_gpu)
+    policy, use_gpu, dispatch_reason = _kernel_dispatch(
+        effective_work, backend=backend, device=device, min_pixels=min_pixels, force_gpu=force_gpu,
+    )
     if not use_gpu:
         out = _cpu_bin_multi_sector_profiles(qv, av, iv, fv, edges, centres, half_width_tol)
         out["device_name"] = None
@@ -4287,11 +4301,9 @@ def gpu_azimuthal_harmonics(
             "fallback_reason": fallback_reason,
         }
 
-    policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    if img.size == 0:
-        use_gpu, dispatch_reason = False, "empty_input"
-    else:
-        use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
+    policy, use_gpu, dispatch_reason = _kernel_dispatch(
+        img.size, backend=backend, device=device, min_pixels=min_pixels, force_gpu=force_gpu,
+    )
     runtime_fallback: str | None = None
     if use_gpu:
         if policy.effective_backend == "opencl" and policy.selected_device is not None:
@@ -4470,7 +4482,9 @@ def gpu_masked_gaussian_smooth_2d(
     rows, cols = int(img.shape[0]), int(img.shape[1])
     n_pixels = rows * cols
 
-    policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
+    policy, use_gpu, dispatch_reason = _kernel_dispatch(
+        n_pixels, backend=backend, device=device, min_pixels=min_pixels, force_gpu=False if sig == 0.0 else force_gpu,
+    )
     if n_pixels == 0 or sig == 0.0:
         reason = "empty_input" if n_pixels == 0 else "zero_sigma_identity"
         record_compute_execution(
@@ -4488,7 +4502,6 @@ def gpu_masked_gaussian_smooth_2d(
             "device_name": None,
             "fallback_reason": reason,
         }
-    use_gpu, dispatch_reason = _decide_gpu_dispatch(n_pixels, policy, force_gpu=force_gpu)
     runtime_fallback: str | None = None
 
     if use_gpu:
@@ -4727,11 +4740,9 @@ def gpu_sample_ellipse_azimuthal_profile(
         if valid_mask is None
         else np.ascontiguousarray(np.broadcast_to(np.asarray(valid_mask, dtype=bool), img.shape))
     )
-    policy = resolve_compute_policy(backend=backend, device=device, min_pixels=min_pixels)
-    if img.size == 0:
-        use_gpu, dispatch_reason = False, "empty_input"
-    else:
-        use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy, force_gpu=force_gpu)
+    policy, use_gpu, dispatch_reason = _kernel_dispatch(
+        img.size, backend=backend, device=device, min_pixels=min_pixels, force_gpu=force_gpu,
+    )
     runtime_fallback: str | None = None
 
     if use_gpu:

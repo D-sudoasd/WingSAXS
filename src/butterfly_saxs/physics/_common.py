@@ -422,14 +422,12 @@ def _bin_azimuthal_from_2d(
         q_bounds: tuple[float | None, float | None] = (q_min, q_max)
         if q_mag is None and chi_deg is None and geometry is None:
             from ..compute import (
-                _decide_gpu_dispatch,
+                _kernel_dispatch,
                 gpu_bin_azimuthal_profile,
                 record_compute_execution,
-                resolve_compute_policy,
             )
 
-            policy = resolve_compute_policy()
-            use_gpu, dispatch_reason = _decide_gpu_dispatch(img.size, policy)
+            policy, use_gpu, dispatch_reason = _kernel_dispatch(img.size)
             if use_gpu:
                 valid_for_gpu = usable if usable is not None else inclusion
                 binned = gpu_bin_azimuthal_profile(

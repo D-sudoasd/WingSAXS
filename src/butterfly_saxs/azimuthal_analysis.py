@@ -163,16 +163,14 @@ def measure_azimuthal_profile(
             raise ValueError("valid_mask must broadcast to the image shape") from exc
 
     from .compute import (
-        _decide_gpu_dispatch,
+        _kernel_dispatch,
         gpu_bin_azimuthal_profile,
-        resolve_compute_policy,
         track_compute_execution,
     )
     from ._observables_types import APPARENT_FLAGS, _flags_with_q_unit
 
     with track_compute_execution() as compute_tracker:
-        policy = resolve_compute_policy()
-        use_gpu, _dispatch_reason = _decide_gpu_dispatch(image.size, policy)
+        _policy, use_gpu, _dispatch_reason = _kernel_dispatch(image.size)
         if use_gpu:
             binned = gpu_bin_azimuthal_profile(
                 image,

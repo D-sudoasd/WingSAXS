@@ -1908,3 +1908,38 @@ def test_explicit_gpu_request_propagates_non_oom_errors_while_preserving_oom_and
                 res = fn()
                 if isinstance(res, dict) and "backend_used" in res:
                     assert res["backend_used"] == "cpu", (req_backend, req_device, name, exc)
+
+
+def test_auto_small_frame_skips_discovery_without_losing_cpu_reason(monkeypatch):
+    from butterfly_saxs import compute
+
+    image, qx, qy, mask = _make_synthetic_2d_frame((48, 64), seed=10)
+    calls = []
+
+    def probe():
+        calls.append(True)
+        raise RuntimeError("probe reached")
+
+    monkeypatch.setattr(compute, "detect_compute_capabilities", probe)
+    monkeypatch.delenv(compute.ENV_GPU_DEVICE, raising=False)
+
+    def unexpected_pool():
+        raise AssertionError("single kernels must not size a worker pool")
+
+    monkeypatch.setattr(compute, "detect_cpu_topology", unexpected_pool)
+    kwargs = dict(q_min=0.15, q_max=0.9, n_q=32, valid_mask=mask, min_pixels=image.size + 1)
+    result = gpu_bin_sector_profile(image, qx, qy, backend="auto", **kwargs)
+    assert result["backend_used"] == "cpu"
+    assert result["fallback_reason"] == "below_pixel_threshold"
+    forced = gpu_bin_sector_profile(image, qx, qy, backend="cuda", force_gpu=False, **kwargs)
+    assert forced["backend_used"] == "cpu"
+    assert forced["fallback_reason"] == "force_cpu"
+    assert not calls
+    with pytest.raises(RuntimeError, match="probe reached"):
+        gpu_bin_sector_profile(image, qx, qy, backend="auto", force_gpu=True, **kwargs)
+    with pytest.raises(RuntimeError, match="probe reached"):
+        gpu_bin_sector_profile(image, qx, qy, backend="auto", device="0", **kwargs)
+    kwargs["min_pixels"] = image.size
+    with pytest.raises(RuntimeError, match="probe reached"):
+        gpu_bin_sector_profile(image, qx, qy, backend="auto", **kwargs)
+    assert len(calls) == 3
