@@ -1,1 +1,3 @@
 *.cmd text eol=crlf
+# Patch context must match the LF-only, hash-pinned delivery scripts.
+/examples/paired_delivery_adapter.patch text eol=lf

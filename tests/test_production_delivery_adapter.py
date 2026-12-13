@@ -22,6 +22,11 @@ EXPECTED = {
 }
 
 
+def test_adapter_preserves_lf_context_on_checkout():
+    # Git matches line endings inside hunks against the pinned LF-only scripts.
+    assert b'\r\n' not in ADAPTER.read_bytes()
+
+
 def load_module(name, path, monkeypatch):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
